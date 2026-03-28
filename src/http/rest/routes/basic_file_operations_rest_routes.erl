@@ -190,5 +190,27 @@ routes() -> [
             aspect = file_at_path, 
             scope = private
         }
+    }},
+    %% Get file content manifest JSON-LD
+    {<<"/data/:id/content-manifest-jsonld">>, rest_handler, #rest_req{
+        method = 'GET',
+        produces = [<<"application/json">>, <<"application/ld+json">>],
+        b_gri = #b_gri{
+            type = op_file,
+            id = ?OBJECTID_BINDING(id),
+            aspect = manifest_jsonld,
+            scope = public
+        }
+    }},
+    %% Get file linkset (FAIR Signposting)
+    {<<"/data/:id/linkset">>, rest_handler, #rest_req{
+        method = 'GET',
+        produces = [<<"application/json">>, <<"application/linkset+json">>],
+        b_gri = #b_gri{
+            type = op_file,
+            id = ?OBJECTID_BINDING(id),
+            aspect = content_linkset,
+            scope = public
+        }
     }}
 ].

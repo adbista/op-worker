@@ -124,8 +124,14 @@ content_types_accepted(Req, #state{rest_req = #rest_req{consumes = Consumes}} = 
     Params :: '*' | [{binary(), binary()}],
     ProvideResource :: atom().
 content_types_provided(Req, #state{rest_req = #rest_req{produces = Produces}} = State) ->
+    AcceptHeader = cowboy_req:header(<<"accept">>, Req),
+    Path = cowboy_req:path(Req),
+    ?warning("content_types_provided called~n"
+             "  Path: ~ts~n"
+             "  Produces: ~p~n"
+             "  Accept header: ~ts",
+        [Path, Produces, AcceptHeader]),
     {[{MediaType, provide_resource} || MediaType <- Produces], Req, State}.
-
 
 %%--------------------------------------------------------------------
 %% @doc Cowboy callback function.

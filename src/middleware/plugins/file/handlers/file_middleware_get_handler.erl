@@ -82,6 +82,8 @@ assert_operation_supported(archive_recall_progress, private)         -> ok;
 assert_operation_supported(archive_recall_log, private)              -> ok;
 assert_operation_supported(api_samples, public)                      -> ok;
 assert_operation_supported(api_samples, private)                     -> ok;
+assert_operation_supported(manifest_jsonld, public)                  -> ok;
+assert_operation_supported(content_linkset, public)                   -> ok;
 assert_operation_supported(dir_size_stats_collection_schema, public) -> ok;
 assert_operation_supported({dir_size_stats_collection, _}, private)  -> ok;
 assert_operation_supported(_, _)                                     -> throw(?ERROR_NOT_SUPPORTED).
@@ -171,6 +173,12 @@ data_spec(#op_req{gri = #gri{aspect = symlink_target, scope = Sc}}) -> #{
 };
 
 data_spec(#op_req{gri = #gri{aspect = As}}) when
+    As =:= manifest_jsonld;
+    As =:= content_linkset
+->
+    #{required => #{id => {binary, guid}}};
+
+data_spec(#op_req{gri = #gri{aspect = As}}) when
     As =:= distribution;
     As =:= storage_locations;
     As =:= acl;
@@ -251,6 +259,8 @@ authorize(#op_req{gri = #gri{id = FileGuid, aspect = As, scope = public}}, _) wh
     As =:= rdf_metadata;
     As =:= symlink_value;
     As =:= symlink_target;
+    As =:= manifest_jsonld;
+    As =:= content_linkset;
     As =:= api_samples
 ->
     file_id:is_share_guid(FileGuid);
@@ -327,6 +337,8 @@ validate(#op_req{gri = #gri{id = Guid, aspect = As}}, _) when
     As =:= archive_recall_details;
     As =:= archive_recall_progress;
     As =:= archive_recall_log;
+    As =:= manifest_jsonld;
+    As =:= content_linkset;
     As =:= api_samples;
     element(1, As) =:= dir_size_stats_collection
 ->
@@ -460,6 +472,20 @@ get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = rdf_met
 
     {ok, value, mi_file_metadata:get_custom_metadata(Auth#auth.session_id, FileRef, rdf, [], false)};
 
+get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = manifest_jsonld}}, _) ->
+    Manifest = handle_manifest_jsonld:build_manifest(Auth#auth.session_id, FileGuid),
+    {ok, value, Manifest};
+
+get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = content_linkset}}, _) ->
+    SessionId = Auth#auth.session_id,
+    ShareId = file_id:guid_to_share_id(FileGuid),
+    HandleId = case share_logic:get_handle(?GUEST_SESS_ID, ShareId) of
+        {ok, HId} -> HId;
+        {error, _} -> undefined
+    end,
+    Linkset = handle_signposting:build_linkset_json(SessionId, FileGuid, ShareId, HandleId),
+    {ok, value, Linkset};
+
 get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = acl}}, _) ->
     ?lfm_check(lfm:get_acl(Auth#auth.session_id, ?FILE_REF(FileGuid)));
 
@@ -589,6 +615,7 @@ delete(_) ->
 %%%===================================================================
 %%% Internal functions
 %%%===================================================================
+
 
 %% @private
 -spec build_listing_start_point_param_spec(binary()) -> middleware_sanitizer:param_spec().

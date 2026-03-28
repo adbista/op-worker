@@ -51,6 +51,12 @@ get_response(#gri{aspect = As}, Result) when
 ->
     ?OK_REPLY(Result);
 
+get_response(#gri{aspect = manifest_jsonld}, Result) ->
+    ?OK_REPLY(Result);
+
+get_response(#gri{aspect = content_linkset}, Result) ->
+    ?OK_REPLY(Result);
+
 get_response(#gri{aspect = As}, RdfMetadata) when
     As =:= rdf_metadata;
     As =:= symlink_value
