@@ -15,9 +15,9 @@
 %%% linkset document including:
 %%%   - cite-as          (persistent identifier / DOI)
 %%%   - type             (Schema.org Dataset + AboutPage)
-%%%   - item             (content download URLs – root tar on OZ + per-file on provider)
+%%%   - item             (content download URLs)
 %%%   - describedby      (JSON-LD manifest, metadata XML, OAI-PMH)
-%%%   - reverse anchors  (describes, collection)
+%%%   - reverse anchors  (describes)
 %%%
 %%% @see https://signposting.org/FAIR/
 %%% @end
@@ -31,8 +31,6 @@
 -include("modules/logical_file_manager/lfm.hrl").
 -include("proto/oneclient/fuse_messages.hrl").
 -include_lib("ctool/include/logging.hrl").
-
--define(MAX_LINKSET_ITEMS, 1000).
 
 -export([
     build_linkset_json/4
@@ -52,8 +50,7 @@
 %% @doc
 %% Builds the full linkset JSON document for a shared file resource.
 %%
-%% Collects all content items (root tar archive on OZ + individual files
-%% on the provider), metadata links, type and cite-as, then produces:
+%% Collects all content items, metadata links, type and cite-as, then produces:
 %%   1. Landing page anchor with all forward relations.
 %%   2. Reverse anchors for bidirectional navigation (FAIR Level 2).
 %% @end
@@ -77,37 +74,37 @@ build_linkset_json(SessionId, FileGuid, ShareId, HandleId) ->
 
 
 %%%===================================================================
-%%% Internal — item builders
+%%% Internal - item builders
 %%%===================================================================
 
 %%--------------------------------------------------------------------
 %% @private
 %% @doc
 %% Builds all item maps for the linkset, including the root x-tar
-%% archive item (on OZ) and individual file items (routed through OZ
+%% and individual file items (routed through OZ
 %% redirector for failover).
+%%
+%% Only direct children are listed (shallow, one level).  Each
+%% subdirectory appears as an item but is NOT traversed recursively;
+%% instead, sub-linkset links are added by build_sub_linkset_links/2
+%% so that a crawler can follow them incrementally.
 %% @end
 %%--------------------------------------------------------------------
 -spec build_all_items(session:id(), file_id:file_guid()) ->
     [json_utils:json_map()].
 build_all_items(SessionId, FileGuid) ->
     {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
-    OzUrl      = oneprovider:get_oz_url(),
-    OzContentUrl = <<OzUrl/binary, "/api/v3/onezone/shares/data/",
-                     ObjectId/binary, "/content">>,
+    ContentUrl = oz_share_data_url(ObjectId, <<"/content">>),
     {ok, FileAttr} = ?lfm_check(lfm:stat(SessionId, ?FILE_REF(FileGuid), [type, name])),
-    RootItem = #{<<"href">> => OzContentUrl,
+    RootItem = #{<<"href">> => ContentUrl,
                  <<"type">> => <<"application/x-tar">>,
                  <<"title">> => FileAttr#file_attr.name},
     ChildItems = case FileAttr#file_attr.type of
         ?DIRECTORY_TYPE ->
-            collect_all_children(SessionId, FileGuid, OzUrl,
-                #{tune_for_large_continuous_listing => true}, [], ?MAX_LINKSET_ITEMS);
+            collect_direct_children(SessionId, FileGuid);
         _ ->
-            ChildUrl = <<OzUrl/binary, "/api/v3/onezone/shares/data/",
-                         ObjectId/binary, "/content">>,
             {MimeT, MimeS, _} = cow_mimetypes:all(FileAttr#file_attr.name),
-            [#{<<"href">> => ChildUrl,
+            [#{<<"href">> => ContentUrl,
                <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
                <<"title">> => FileAttr#file_attr.name}]
     end,
@@ -117,72 +114,59 @@ build_all_items(SessionId, FileGuid) ->
 %%--------------------------------------------------------------------
 %% @private
 %% @doc
-%% Recursively collects all descendant items (files and subdirectories).
-%% Subdirectories are included as items and also traversed for their
-%% children.  Stops collecting after Remaining items have been gathered.
+%% Collects item maps for the direct children of a directory (one
+%% level only, no recursion).  Both files and subdirectories are
+%% returned as linkset items.
 %% @end
 %%--------------------------------------------------------------------
--spec collect_all_children(session:id(), file_id:file_guid(),
-    binary(), file_listing:options(), [json_utils:json_map()],
-    non_neg_integer()
-) -> [json_utils:json_map()].
-collect_all_children(_SessionId, _FileGuid, _OzUrl, _ListOpts, Acc, Remaining) when Remaining =< 0 ->
-    Acc;
-collect_all_children(SessionId, FileGuid, OzUrl, ListOpts, Acc, Remaining) ->
-    {ok, Children, PaginationToken} = ?lfm_check(lfm:get_children_attrs(
-        SessionId, ?FILE_REF(FileGuid), ListOpts, [guid, name, type]
+-spec collect_direct_children(session:id(), file_id:file_guid()) ->
+    [json_utils:json_map()].
+collect_direct_children(SessionId, FileGuid) ->
+    OzDataPrefix = oz_share_data_prefix(),
+    {ok, Children, _} = ?lfm_check(lfm:get_children_attrs(
+        SessionId, ?FILE_REF(FileGuid),
+        #{tune_for_large_continuous_listing => false},
+        [guid, name, type]
     )),
-    {NewItems, NewRemaining} = lists:foldl(
-        fun(_Child, {ItemAcc, 0}) ->
-            {ItemAcc, 0};
-        (#file_attr{guid = CG, name = CN, type = CT}, {ItemAcc, Rem}) ->
+    lists:filtermap(
+        fun(#file_attr{guid = CG, name = CN, type = CT}) ->
             {ok, ChildId} = file_id:guid_to_objectid(CG),
-            ChildUrl = <<OzUrl/binary, "/api/v3/onezone/shares/data/",
-                         ChildId/binary, "/content">>,
+            ChildUrl = <<OzDataPrefix/binary, ChildId/binary, "/content">>,
             case CT of
                 ?DIRECTORY_TYPE ->
-                    DirItem = #{
-                        <<"href">> => ChildUrl,
-                        <<"type">> => <<"application/x-tar">>,
-                        <<"title">> => CN
-                    },
-                    SubItems = collect_all_children(
-                        SessionId, CG, OzUrl,
-                        #{tune_for_large_continuous_listing => true}, [], Rem - 1),
-                    {ItemAcc ++ [DirItem | SubItems], Rem - 1 - length(SubItems)};
-                _ ->
+                    {true, #{<<"href">> => ChildUrl,
+                             <<"type">> => <<"application/x-tar">>,
+                             <<"title">> => CN}};
+                ?REGULAR_FILE_TYPE ->
                     {MimeT, MimeS, _} = cow_mimetypes:all(CN),
-                    {ItemAcc ++ [#{
-                        <<"href">> => ChildUrl,
-                        <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
-                        <<"title">> => CN
-                    }], Rem - 1}
+                    {true, #{<<"href">> => ChildUrl,
+                             <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
+                             <<"title">> => CN}};
+                _ ->
+                    false
             end
-        end, {[], Remaining}, Children),
-    AllItems = Acc ++ NewItems,
-    case NewRemaining =< 0 orelse file_listing:is_finished(PaginationToken) of
-        true ->
-            AllItems;
-        false ->
-            collect_all_children(SessionId, FileGuid, OzUrl,
-                #{pagination_token => PaginationToken}, AllItems, NewRemaining)
-    end.
+        end, Children).
 
 
 %%%===================================================================
-%%% Internal — signposting data builders
+%%% Internal - signposting data builders
 %%%===================================================================
 
 %% @private
 -spec build_signposting_data(od_share:id(), od_handle:id() | undefined,
     file_id:file_guid(), [json_utils:json_map()]) -> [signposting_tuple()].
 build_signposting_data(ShareId, HandleId, FileGuid, Items) ->
+    [RootItem | ChildItems] = Items,
+    {DirChildren, FileChildren} = lists:partition(
+        fun(#{<<"type">> := T}) -> T =:= <<"application/x-tar">> end,
+        ChildItems),
     lists:flatten([
         build_cite_as_data(HandleId),
         build_type_data(),
-        build_item_tuples(Items),
+        build_item_tuples([RootItem | FileChildren]),
         build_describedby(ShareId, HandleId),
-        build_content_describedby(FileGuid)
+        build_content_describedby(FileGuid),
+        build_sub_linkset_links(DirChildren)
     ]).
 
 %% @private
@@ -266,18 +250,42 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
             []
     end.
 
+%%--------------------------------------------------------------------
+%% @private
+%% @doc
+%% Emits describedby links to sub-linkset endpoints for every
+%% directory item.  This allows crawlers to incrementally discover
+%% the full tree without the root linkset having to traverse it.
+%% @end
+%%--------------------------------------------------------------------
+-spec build_sub_linkset_links([json_utils:json_map()]) -> [signposting_tuple()].
+build_sub_linkset_links(Items) ->
+    lists:filtermap(fun(#{<<"type">> := <<"application/x-tar">>} = Item) ->
+        %% x-tar items are directories; derive linkset URL from content URL
+        case maps:get(<<"href">>, Item, undefined) of
+            undefined -> false;
+            ContentHref ->
+                %% ContentHref ends with "/content"; strip it to get the base
+                BaseLen = byte_size(ContentHref) - byte_size(<<"/content">>),
+                <<Base:BaseLen/binary, "/content">> = ContentHref,
+                LinksetUrl = <<Base/binary, "/linkset">>,
+                Title = maps:get(<<"title">>, Item, undefined),
+                {true, {<<"describedby">>, LinksetUrl,
+                        <<"application/linkset+json">>, undefined, Title}}
+        end;
+    (_) -> false
+    end, Items).
+
 %% @private
 -spec build_content_describedby(file_id:file_guid()) -> [signposting_tuple()].
 build_content_describedby(FileGuid) ->
     {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
-    OzUrl = oneprovider:get_oz_url(),
-    ContentUrl = <<OzUrl/binary, "/api/v3/onezone/shares/data/",
-                   ObjectId/binary, "/content-manifest-jsonld">>,
+    ContentUrl = oz_share_data_url(ObjectId, <<"/content-manifest-jsonld">>),
     [{<<"describedby">>, ContentUrl, <<"application/ld+json">>}].
 
 
 %%%===================================================================
-%%% Internal — reverse anchors & helpers
+%%% Internal - reverse anchors & helpers
 %%%===================================================================
 
 %% @private
@@ -285,13 +293,10 @@ build_content_describedby(FileGuid) ->
 build_reverse_anchor_objects(LandingUrl, SignData) ->
     DescribedByUrls = [Href || {<<"describedby">>, Href, _}    <- SignData]
                    ++ [Href || {<<"describedby">>, Href, _, _} <- SignData],
-    ItemUrls        = [Href || {<<"item">>,        Href, _, _, _} <- SignData],
     LandingRef      = [#{<<"href">> => LandingUrl}],
     DescObjs = [#{<<"anchor">> => Url, <<"describes">>  => LandingRef}
                 || Url <- DescribedByUrls],
-    CollObjs = [#{<<"anchor">> => Url, <<"collection">> => LandingRef}
-                || Url <- ItemUrls],
-    DescObjs ++ CollObjs.
+    DescObjs.
 
 
 %% @private
@@ -314,3 +319,21 @@ signposting_tuple_to_linkset_entry({Rel, Href, Mime, Profile, undefined}) ->
     {Rel, #{<<"href">> => Href, <<"type">> => Mime, <<"profile">> => Profile}};
 signposting_tuple_to_linkset_entry({Rel, Href, Mime, Profile, Title}) ->
     {Rel, #{<<"href">> => Href, <<"type">> => Mime, <<"profile">> => Profile, <<"title">> => Title}}.
+
+
+%% @private
+%% @doc Returns the OZ share data API prefix, e.g.
+%% <<"https://oz.example.com/api/v3/onezone/shares/data/">>.
+-spec oz_share_data_prefix() -> binary().
+oz_share_data_prefix() ->
+    OzUrl = oneprovider:get_oz_url(),
+    <<OzUrl/binary, "/api/v3/onezone/shares/data/">>.
+
+%% @private
+%% @doc Builds a full OZ share data URL for the given ObjectId and suffix.
+%% Example: oz_share_data_url(ObjectId, <<"/content">>) ->
+%%   <<"https://oz.example.com/api/v3/onezone/shares/data/abc123/content">>.
+-spec oz_share_data_url(binary(), binary()) -> binary().
+oz_share_data_url(ObjectId, Suffix) ->
+    Prefix = oz_share_data_prefix(),
+    <<Prefix/binary, ObjectId/binary, Suffix/binary>>.

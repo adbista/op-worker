@@ -16,8 +16,8 @@
 -author("Lukasz Opiola").
 
 -include("graph_sync/provider_graph_sync.hrl").
+-include("modules/datastore/datastore_models.hrl").
 -include_lib("ctool/include/logging.hrl").
--include_lib("ctool/include/errors.hrl").
 
 %% API
 -export([handle_connected_to_oz/0]).
@@ -25,6 +25,7 @@
 -export([handle_disconnected_from_oz/0]).
 -export([handle_deregistered_from_oz/0]).
 -export([handle_entity_deleted/1]).
+-export([handle_entity_updated/2]).
 
 %%%===================================================================
 %%% API
@@ -116,6 +117,26 @@ handle_entity_deleted(GRI) ->
     end.
 
 
+%%--------------------------------------------------------------------
+%% @doc
+%% Called when the Oneprovider received a push info that an entity
+%% has been updated in Onezone.
+%% Currently reacts only to od_handle updates carrying a new IMO.
+%% Errors are logged, but ignored.
+%% @end
+%%--------------------------------------------------------------------
+-spec handle_entity_updated(gri:gri(), datastore:doc()) -> ok.
+handle_entity_updated(GRI, Doc) ->
+    try
+        on_entity_updated(GRI, Doc),
+        ok
+    catch Class:Reason:Stacktrace ->
+        ?error_stacktrace("Failed to run on-entity-updated procedures for ~ts - ~w:~tp", [
+            gri:serialize(GRI), Class, Reason
+        ], Stacktrace)
+    end.
+
+
 %%%===================================================================
 %%% Callback implementations
 %%%===================================================================
@@ -171,4 +192,13 @@ on_entity_deleted(#gri{type = od_token, id = TokenId, aspect = instance}) ->
 on_entity_deleted(#gri{type = temporary_token_secret, id = UserId, aspect = user}) ->
     ok = auth_cache:report_temporary_tokens_deletion(UserId);
 on_entity_deleted(_) ->
+    ok.
+
+
+%% NOTE: these procedures are run on a single cluster node.
+%% @private
+-spec on_entity_updated(gri:gri(), datastore:doc()) -> ok | no_return().
+on_entity_updated(#gri{type = od_handle, id = HandleId, aspect = instance}, Doc) ->
+    ro_crate_metadata_writer:handle_imo_update(HandleId, Doc);
+on_entity_updated(_, _) ->
     ok.

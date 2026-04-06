@@ -562,6 +562,7 @@ process_push_message_async(#gs_push_graph{gri = GRI, data = Resource, change_typ
     % maybe_coalesce_cache/4 has its internal error handling, don't crash and
     % carry on if something goes sideways
     catch maybe_coalesce_cache(get_connection_pid(), GRI, Doc, Revision),
+    gs_hooks:handle_entity_updated(GRI, Doc),
     ok.
 
 
