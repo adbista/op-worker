@@ -168,7 +168,7 @@ collect_direct_children(SessionId, FileGuid, Offset) ->
     od_handle:id() | undefined, file_id:file_guid(),
     [json_utils:json_map()]) -> [signposting_tuple()].
 build_signposting_data(true = _IsRoot, 0 = _Offset, ShareId, HandleId, FileGuid, Items) ->
-    %% Root, first page — full scholarly object metadata + linkset per child dir
+    %% Root, first page - full scholarly object metadata + linkset per child dir
     DirItems = [I || #{<<"type">> := <<"application/x-tar">>} = I <- Items],
     lists:flatten([
         build_cite_as_data(HandleId),
@@ -180,9 +180,11 @@ build_signposting_data(true = _IsRoot, 0 = _Offset, ShareId, HandleId, FileGuid,
         build_ro_crate_describedby(Items)
     ]);
 build_signposting_data(_IsRoot, _Offset, _ShareId, _HandleId, _FileGuid, Items) ->
-    %% Continuation page (any root page with offset>0) or child — only items
+    %% Continuation page (any root page with offset>0) or child - items + linksets for child dirs
+    DirItems = [I || #{<<"type">> := <<"application/x-tar">>} = I <- Items],
     lists:flatten([
-        build_item_tuples(Items)
+        build_item_tuples(Items),
+        build_sub_linkset_tuples(DirItems)
     ]).
 
 %% @private
