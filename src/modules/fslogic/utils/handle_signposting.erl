@@ -6,18 +6,25 @@
 %%% @end
 %%%-------------------------------------------------------------------
 %%% @doc
-%%% Implements FAIR Signposting for shared file resources served by
-%%% the provider (op-worker).
+%%% Implements FAIR Signposting for shared file resources.
 %%%
-%%% All URLs pointing to the share landing page, metadata endpoints,
-%%% and OAI-PMH are on Onezone (OZ), while content download URLs
-%%% point to this provider.  The module builds a full RFC 9264
-%%% linkset document including:
-%%%   - cite-as          (persistent identifier / DOI)
-%%%   - type             (Schema.org Dataset + AboutPage)
-%%%   - item             (content download URLs)
-%%%   - describedby      (JSON-LD manifest, metadata XML, OAI-PMH)
-%%%   - reverse anchors  (describes)
+%%% Metadata/landing URLs point to Onezone, content URLs point to
+%%% this provider.
+%%%
+%%% Two modes based on whether the file is the share root or nested:
+%%%
+%%% Root linkset (anchor = /share/{ShareId}):
+%%%   cite-as, type (Dataset + AboutPage), item (children),
+%%%   describedby (JSON-LD, metadata XML, OAI-PMH),
+%%%   reverse anchors (describes, collection, linkset).
+%%%
+%%% Child linkset (anchor = .../data/{ObjectId}/content):
+%%%   item (children if dir), collection (root landing page),
+%%%   reverse anchors (collection, linkset).
+%%%   No cite-as, type or share-level describedby.
+%%%
+%%% Also exports build_signposting_link_header/1 for the HTTP Link
+%%% header pointing to the linkset endpoint (FAIR Level 2).
 %%%
 %%% @see https://signposting.org/FAIR/
 %%% @end
@@ -32,8 +39,10 @@
 -include("proto/oneclient/fuse_messages.hrl").
 -include_lib("ctool/include/logging.hrl").
 
+
 -export([
-    build_linkset_json/4
+    build_linkset_json/5,
+    build_signposting_link_header/1
 ]).
 
 -type signposting_tuple() ::
@@ -48,29 +57,47 @@
 
 %%--------------------------------------------------------------------
 %% @doc
-%% Builds the full linkset JSON document for a shared file resource.
-%%
-%% Collects all content items, metadata links, type and cite-as, then produces:
-%%   1. Landing page anchor with all forward relations.
-%%   2. Reverse anchors for bidirectional navigation (FAIR Level 2).
+%% Builds the full linkset JSON for a shared file resource.
+%% Offset controls pagination of directory children (ignored for
+%% regular files).
 %% @end
 %%--------------------------------------------------------------------
 -spec build_linkset_json(session:id(), file_id:file_guid(),
-    od_share:id(), od_handle:id() | undefined) -> json_utils:json_map().
-build_linkset_json(SessionId, FileGuid, ShareId, HandleId) ->
-    OzUrl      = oneprovider:get_oz_url(),
-    LandingUrl = <<OzUrl/binary, "/share/", ShareId/binary>>,
-    Items      = build_all_items(SessionId, FileGuid),
-    SignData   = build_signposting_data(ShareId, HandleId, FileGuid, Items),
+    od_share:id(), od_handle:id() | undefined, non_neg_integer()) ->
+    {json_utils:json_map(), #{binary() => binary()}}.
+build_linkset_json(SessionId, FileGuid, ShareId, HandleId, Offset) ->
+    OzUrl       = oneprovider:get_oz_url(),
+    IsRoot      = share_logic:is_share_root_file(FileGuid, ShareId),
+    AnchorUrl   = resolve_anchor_url(IsRoot, FileGuid, ShareId, OzUrl),
+    RootLanding = <<OzUrl/binary, "/share/", ShareId/binary>>,
+    {Items, HasMore} = build_all_items(SessionId, FileGuid, Offset),
+    SignData    = build_signposting_data(IsRoot, Offset, ShareId, HandleId, FileGuid, Items),
 
     Grouped = lists:foldl(fun(Tuple, Acc) ->
         {Rel, Entry} = signposting_tuple_to_linkset_entry(Tuple),
         maps:update_with(Rel, fun(L) -> L ++ [Entry] end, [Entry], Acc)
     end, #{}, SignData),
 
-    LandingObj = maps:merge(#{<<"anchor">> => LandingUrl}, Grouped),
-    ReverseObjs = build_reverse_anchor_objects(LandingUrl, SignData),
-    #{<<"linkset">> => [LandingObj | ReverseObjs]}.
+    AnchorObj = maps:merge(#{<<"anchor">> => AnchorUrl}, Grouped),
+    ReverseObjs = build_reverse_anchor_objects(RootLanding, SignData),
+    Body = #{<<"linkset">> => [AnchorObj | ReverseObjs]},
+    {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
+    BaseLinksetUrl = oz_share_data_url(ObjectId, <<"/linkset">>),
+    Headers = share_content_listing:build_pagination_headers(HasMore, BaseLinksetUrl, Offset),
+    {Body, Headers}.
+
+
+%%--------------------------------------------------------------------
+%% @doc
+%% Returns the HTTP Link header value pointing to the file's linkset
+%% endpoint (FAIR Signposting Level 2, RFC 9264).
+%% @end
+%%--------------------------------------------------------------------
+-spec build_signposting_link_header(file_id:file_guid()) -> binary().
+build_signposting_link_header(FileGuid) ->
+    {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
+    LinksetUrl = oz_share_data_url(ObjectId, <<"/linkset">>),
+    <<"<", LinksetUrl/binary, ">; rel=\"linkset\"; type=\"application/linkset+json\"">>.
 
 
 %%%===================================================================
@@ -80,55 +107,38 @@ build_linkset_json(SessionId, FileGuid, ShareId, HandleId) ->
 %%--------------------------------------------------------------------
 %% @private
 %% @doc
-%% Builds all item maps for the linkset, including the root x-tar
-%% and individual file items (routed through OZ
-%% redirector for failover).
-%%
-%% Only direct children are listed (shallow, one level).  Each
-%% subdirectory appears as an item but is NOT traversed recursively;
-%% instead, sub-linkset links are added by build_sub_linkset_links/2
-%% so that a crawler can follow them incrementally.
+%% Builds item maps for the linkset - direct children (one level).
+%% For directories: one page of children. For files: the file itself.
+%% Returns `{Items, HasMore}' for pagination support.
 %% @end
 %%--------------------------------------------------------------------
--spec build_all_items(session:id(), file_id:file_guid()) ->
-    [json_utils:json_map()].
-build_all_items(SessionId, FileGuid) ->
-    {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
-    ContentUrl = oz_share_data_url(ObjectId, <<"/content">>),
+-spec build_all_items(session:id(), file_id:file_guid(), non_neg_integer()) ->
+    {[json_utils:json_map()], boolean()}.
+build_all_items(SessionId, FileGuid, Offset) ->
     {ok, FileAttr} = ?lfm_check(lfm:stat(SessionId, ?FILE_REF(FileGuid), [type, name])),
-    RootItem = #{<<"href">> => ContentUrl,
-                 <<"type">> => <<"application/x-tar">>,
-                 <<"title">> => FileAttr#file_attr.name},
-    ChildItems = case FileAttr#file_attr.type of
+    case FileAttr#file_attr.type of
         ?DIRECTORY_TYPE ->
-            collect_direct_children(SessionId, FileGuid);
+            collect_direct_children(SessionId, FileGuid, Offset);
         _ ->
+            {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
+            ContentUrl = oz_share_data_url(ObjectId, <<"/content">>),
             {MimeT, MimeS, _} = cow_mimetypes:all(FileAttr#file_attr.name),
-            [#{<<"href">> => ContentUrl,
+            {[#{<<"href">> => ContentUrl,
                <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
-               <<"title">> => FileAttr#file_attr.name}]
-    end,
-    [RootItem | ChildItems].
+               <<"title">> => FileAttr#file_attr.name}], false}
+    end.
 
 
-%%--------------------------------------------------------------------
 %% @private
-%% @doc
-%% Collects item maps for the direct children of a directory (one
-%% level only, no recursion).  Both files and subdirectories are
-%% returned as linkset items.
-%% @end
-%%--------------------------------------------------------------------
--spec collect_direct_children(session:id(), file_id:file_guid()) ->
-    [json_utils:json_map()].
-collect_direct_children(SessionId, FileGuid) ->
+%% @doc Collects item maps for one page of direct children of a directory.
+-spec collect_direct_children(session:id(), file_id:file_guid(), non_neg_integer()) ->
+    {[json_utils:json_map()], boolean()}.
+collect_direct_children(SessionId, FileGuid, Offset) ->
     OzDataPrefix = oz_share_data_prefix(),
-    {ok, Children, _} = ?lfm_check(lfm:get_children_attrs(
-        SessionId, ?FILE_REF(FileGuid),
-        #{tune_for_large_continuous_listing => false},
-        [guid, name, type]
-    )),
-    lists:filtermap(
+    {Children, HasMore} = share_content_listing:list_children_page(
+        SessionId, FileGuid, Offset, [guid, name, type]
+    ),
+    Items = lists:filtermap(
         fun(#file_attr{guid = CG, name = CN, type = CT}) ->
             {ok, ChildId} = file_id:guid_to_objectid(CG),
             ChildUrl = <<OzDataPrefix/binary, ChildId/binary, "/content">>,
@@ -145,7 +155,8 @@ collect_direct_children(SessionId, FileGuid) ->
                 _ ->
                     false
             end
-        end, Children).
+        end, Children),
+    {Items, HasMore}.
 
 
 %%%===================================================================
@@ -153,20 +164,25 @@ collect_direct_children(SessionId, FileGuid) ->
 %%%===================================================================
 
 %% @private
--spec build_signposting_data(od_share:id(), od_handle:id() | undefined,
-    file_id:file_guid(), [json_utils:json_map()]) -> [signposting_tuple()].
-build_signposting_data(ShareId, HandleId, FileGuid, Items) ->
-    [RootItem | ChildItems] = Items,
-    {DirChildren, FileChildren} = lists:partition(
-        fun(#{<<"type">> := T}) -> T =:= <<"application/x-tar">> end,
-        ChildItems),
+-spec build_signposting_data(boolean(), non_neg_integer(), od_share:id(),
+    od_handle:id() | undefined, file_id:file_guid(),
+    [json_utils:json_map()]) -> [signposting_tuple()].
+build_signposting_data(true = _IsRoot, 0 = _Offset, ShareId, HandleId, FileGuid, Items) ->
+    %% Root, first page — full scholarly object metadata + linkset per child dir
+    DirItems = [I || #{<<"type">> := <<"application/x-tar">>} = I <- Items],
     lists:flatten([
         build_cite_as_data(HandleId),
         build_type_data(),
-        build_item_tuples([RootItem | FileChildren]),
+        build_item_tuples(Items),
+        build_sub_linkset_tuples(DirItems),
         build_describedby(ShareId, HandleId),
         build_content_describedby(FileGuid),
-        build_sub_linkset_links(DirChildren)
+        build_ro_crate_describedby(Items)
+    ]);
+build_signposting_data(_IsRoot, _Offset, _ShareId, _HandleId, _FileGuid, Items) ->
+    %% Continuation page (any root page with offset>0) or child — only items
+    lists:flatten([
+        build_item_tuples(Items)
     ]).
 
 %% @private
@@ -192,13 +208,8 @@ build_type_data() ->
         {<<"type">>, <<"https://schema.org/AboutPage">>}
     ].
 
-%%--------------------------------------------------------------------
 %% @private
-%% @doc
-%% Converts item maps into signposting tuples preserving href, type
-%% and title.
-%% @end
-%%--------------------------------------------------------------------
+%% @doc Converts item maps to signposting tuples.
 -spec build_item_tuples([json_utils:json_map()]) -> [signposting_tuple()].
 build_item_tuples(Items) ->
     lists:map(fun(ItemMap) ->
@@ -250,31 +261,27 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
             []
     end.
 
-%%--------------------------------------------------------------------
+% %%--------------------------------------------------------------------
+% %% @private
+% %% @doc
+% %% Emits `linkset' relation links (in the landing page anchor) for
+% %% every directory child.  Each link points to the subdirectory's own
+% %% linkset endpoint so that crawlers can discover deeper levels.
+% %%
+% %% This is an extension beyond the FAIR Signposting Profile - the
+% %% `linkset' relation is registered in IANA and semantically correct
 %% @private
-%% @doc
-%% Emits describedby links to sub-linkset endpoints for every
-%% directory item.  This allows crawlers to incrementally discover
-%% the full tree without the root linkset having to traverse it.
+%% @doc For each directory child, emits a linkset relation pointing to that
+%% child's own /linkset endpoint, per RFC 9264 §6 for hierarchical navigation.
 %% @end
 %%--------------------------------------------------------------------
--spec build_sub_linkset_links([json_utils:json_map()]) -> [signposting_tuple()].
-build_sub_linkset_links(Items) ->
-    lists:filtermap(fun(#{<<"type">> := <<"application/x-tar">>} = Item) ->
-        %% x-tar items are directories; derive linkset URL from content URL
-        case maps:get(<<"href">>, Item, undefined) of
-            undefined -> false;
-            ContentHref ->
-                %% ContentHref ends with "/content"; strip it to get the base
-                BaseLen = byte_size(ContentHref) - byte_size(<<"/content">>),
-                <<Base:BaseLen/binary, "/content">> = ContentHref,
-                LinksetUrl = <<Base/binary, "/linkset">>,
-                Title = maps:get(<<"title">>, Item, undefined),
-                {true, {<<"describedby">>, LinksetUrl,
-                        <<"application/linkset+json">>, undefined, Title}}
-        end;
-    (_) -> false
-    end, Items).
+-spec build_sub_linkset_tuples([json_utils:json_map()]) -> [signposting_tuple()].
+build_sub_linkset_tuples(DirItems) ->
+    lists:map(fun(#{<<"href">> := ContentHref} = Item) ->
+        LinksetUrl = content_url_to_linkset_url(ContentHref),
+        Title = maps:get(<<"title">>, Item, undefined),
+        {<<"linkset">>, LinksetUrl, <<"application/linkset+json">>, undefined, Title}
+    end, DirItems).
 
 %% @private
 -spec build_content_describedby(file_id:file_guid()) -> [signposting_tuple()].
@@ -283,20 +290,64 @@ build_content_describedby(FileGuid) ->
     ContentUrl = oz_share_data_url(ObjectId, <<"/content-manifest-jsonld">>),
     [{<<"describedby">>, ContentUrl, <<"application/ld+json">>}].
 
+%% @private
+%% @doc If ro-crate-metadata.json is among the children, emits
+%% a describedby link to it with RO-Crate profile.
+-spec build_ro_crate_describedby([json_utils:json_map()]) -> [signposting_tuple()].
+build_ro_crate_describedby(Items) ->
+    case find_ro_crate_metadata_item(Items) of
+        undefined ->
+            [];
+        #{<<"href">> := Href} ->
+            [{<<"describedby">>, Href, <<"application/ld+json">>,
+              <<"https://w3id.org/ro/crate/1.2">>}]
+    end.
+
+%% @private
+-spec find_ro_crate_metadata_item([json_utils:json_map()]) ->
+    json_utils:json_map() | undefined.
+find_ro_crate_metadata_item([]) ->
+    undefined;
+find_ro_crate_metadata_item([#{<<"title">> := <<"ro-crate-metadata.json">>} = Item | _]) ->
+    Item;
+find_ro_crate_metadata_item([_ | Rest]) ->
+    find_ro_crate_metadata_item(Rest).
+
 
 %%%===================================================================
 %%% Internal - reverse anchors & helpers
 %%%===================================================================
 
 %% @private
+%% @doc Builds reverse anchor objects for bidirectional navigation.
+%% Collection always points to the root landing page.
 -spec build_reverse_anchor_objects(binary(), [signposting_tuple()]) -> [map()].
-build_reverse_anchor_objects(LandingUrl, SignData) ->
+build_reverse_anchor_objects(RootLandingUrl, SignData) ->
+    %% Metadata resources: describes (only present in root linksets)
     DescribedByUrls = [Href || {<<"describedby">>, Href, _}    <- SignData]
                    ++ [Href || {<<"describedby">>, Href, _, _} <- SignData],
-    LandingRef      = [#{<<"href">> => LandingUrl}],
+    LandingRef      = [#{<<"href">> => RootLandingUrl}],
     DescObjs = [#{<<"anchor">> => Url, <<"describes">>  => LandingRef}
                 || Url <- DescribedByUrls],
-    DescObjs.
+
+    %% Content resources: collection (root landing page)
+    %%                    + linkset (directory items only)
+    ItemTuples = [{Href, Type} || {<<"item">>, Href, Type, _, _} <- SignData],
+    RootLandingRef = [#{<<"href">> => RootLandingUrl, <<"type">> => <<"text/html">>}],
+    ItemObjs = lists:map(fun({Href, Type}) ->
+        BaseObj = #{<<"anchor">> => Href,
+                    <<"collection">> => RootLandingRef},
+        case Type of
+            <<"application/x-tar">> ->
+                %% Directory child - also advertise its own linkset
+                LinksetUrl = content_url_to_linkset_url(Href),
+                BaseObj#{<<"linkset">> => [#{<<"href">> => LinksetUrl,
+                                             <<"type">> => <<"application/linkset+json">>}]};
+            _ ->
+                BaseObj
+        end
+    end, ItemTuples),
+    DescObjs ++ ItemObjs.
 
 
 %% @private
@@ -322,8 +373,16 @@ signposting_tuple_to_linkset_entry({Rel, Href, Mime, Profile, Title}) ->
 
 
 %% @private
-%% @doc Returns the OZ share data API prefix, e.g.
-%% <<"https://oz.example.com/api/v3/onezone/shares/data/">>.
+%% @doc Returns the anchor URL: landing page for root, data URL for nested.
+-spec resolve_anchor_url(boolean(), file_id:file_guid(), od_share:id(), binary()) -> binary().
+resolve_anchor_url(true = _IsRoot, _FileGuid, ShareId, OzUrl) ->
+    <<OzUrl/binary, "/share/", ShareId/binary>>;
+resolve_anchor_url(false = _IsRoot, FileGuid, _ShareId, _OzUrl) ->
+    {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
+    oz_share_data_url(ObjectId, <<"/content">>).
+
+%% @private
+%% @doc Returns the OZ share data API prefix.
 -spec oz_share_data_prefix() -> binary().
 oz_share_data_prefix() ->
     OzUrl = oneprovider:get_oz_url(),
@@ -331,9 +390,16 @@ oz_share_data_prefix() ->
 
 %% @private
 %% @doc Builds a full OZ share data URL for the given ObjectId and suffix.
-%% Example: oz_share_data_url(ObjectId, <<"/content">>) ->
-%%   <<"https://oz.example.com/api/v3/onezone/shares/data/abc123/content">>.
 -spec oz_share_data_url(binary(), binary()) -> binary().
 oz_share_data_url(ObjectId, Suffix) ->
     Prefix = oz_share_data_prefix(),
     <<Prefix/binary, ObjectId/binary, Suffix/binary>>.
+
+%% @private
+%% @doc Replaces trailing /content with /linkset in a content URL.
+-spec content_url_to_linkset_url(binary()) -> binary().
+content_url_to_linkset_url(ContentUrl) ->
+    SuffixLen = byte_size(<<"/content">>),
+    BaseLen   = byte_size(ContentUrl) - SuffixLen,
+    <<Base:BaseLen/binary, "/content">> = ContentUrl,
+    <<Base/binary, "/linkset">>.

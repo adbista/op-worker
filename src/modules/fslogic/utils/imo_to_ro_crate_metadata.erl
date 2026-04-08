@@ -189,12 +189,14 @@ add_root_dataset(State0, Imo, RootId) ->
         case V of undefined -> false; _ -> {true, V} end
     end, tl_safe(Titles)),
 
-    %% description (REQUIRED)
-    Descriptions = safe_list(Imo#imo_record.descriptions),
-    Description = case first_defined_value(Descriptions,
-                        fun(#imo_description{value = V}) -> V end) of
-        undefined -> <<"No description available.">>;
-        DV -> DV
+    %% description (REQUIRED) - join all descriptions, last first
+    DescVals = lists:reverse([V || #imo_description{value = V} <-
+        safe_list(Imo#imo_record.descriptions), V =/= undefined]),
+    Description = case DescVals of
+        [] -> <<"No description available.">>;
+        _ -> lists:foldl(fun(V, <<>>) -> V;
+                            (V, Acc) -> <<Acc/binary, "\n\n", V/binary>>
+                         end, <<>>, DescVals)
     end,
 
     %% datePublished (REQUIRED by RO-Crate 1.2)
@@ -219,12 +221,10 @@ add_root_dataset(State0, Imo, RootId) ->
     %% keywords from subjects
     {D2, State1} = build_keywords(D1, State0, safe_list(Imo#imo_record.subjects)),
 
-    %% inLanguage
-    D3 = case first_defined_value(safe_list(Imo#imo_record.languages),
-                                   fun(#imo_term{value = V}) -> V end) of
-        undefined -> D2;
-        LV -> D2#{<<"inLanguage">> => LV}
-    end,
+    %% inLanguage - include all languages
+    LangVals = [V || #imo_term{value = V} <-
+        safe_list(Imo#imo_record.languages), V =/= undefined],
+    D3 = maybe_set(<<"inLanguage">>, LangVals, D2),
 
     %% creator, contributor, publisher
     {CreatorRefs, State2} = build_agent_refs(State1,
@@ -710,12 +710,14 @@ add_common_rep_fields(Entity, Rep) ->
         undefined -> Entity;
         FV -> Entity#{<<"encodingFormat">> => FV}
     end,
-    %% description
-    case first_defined_value(
-            safe_list(Rep#imo_digital_representation.descriptions),
-            fun(#imo_description{value = V}) -> V end) of
-        undefined -> E1;
-        DV -> E1#{<<"description">> => DV}
+    %% description - join all descriptions, last first
+    RepDescVals = lists:reverse([V || #imo_description{value = V} <-
+        safe_list(Rep#imo_digital_representation.descriptions), V =/= undefined]),
+    case RepDescVals of
+        [] -> E1;
+        _ -> E1#{<<"description">> => lists:foldl(
+            fun(V, <<>>) -> V; (V, Acc) -> <<Acc/binary, "\n\n", V/binary>> end,
+            <<>>, RepDescVals)}
     end.
 
 

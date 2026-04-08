@@ -176,7 +176,8 @@ data_spec(#op_req{gri = #gri{aspect = As}}) when
     As =:= manifest_jsonld;
     As =:= content_linkset
 ->
-    #{required => #{id => {binary, guid}}};
+    #{required => #{id => {binary, guid}},
+      optional => #{<<"offset">> => {integer, {not_lower_than, 0}}}};
 
 data_spec(#op_req{gri = #gri{aspect = As}}) when
     As =:= distribution;
@@ -472,18 +473,20 @@ get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = rdf_met
 
     {ok, value, mi_file_metadata:get_custom_metadata(Auth#auth.session_id, FileRef, rdf, [], false)};
 
-get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = manifest_jsonld}}, _) ->
-    Manifest = handle_manifest_jsonld:build_manifest(Auth#auth.session_id, FileGuid),
+get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = manifest_jsonld}}, _) ->
+    Offset = maps:get(<<"offset">>, Data, 0),
+    Manifest = handle_manifest_jsonld:build_manifest(Auth#auth.session_id, FileGuid, Offset),
     {ok, value, Manifest};
 
-get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = content_linkset}}, _) ->
+get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = content_linkset}}, _) ->
     SessionId = Auth#auth.session_id,
+    Offset = maps:get(<<"offset">>, Data, 0),
     ShareId = file_id:guid_to_share_id(FileGuid),
     HandleId = case share_logic:get_handle(?GUEST_SESS_ID, ShareId) of
         {ok, HId} -> HId;
         {error, _} -> undefined
     end,
-    Linkset = handle_signposting:build_linkset_json(SessionId, FileGuid, ShareId, HandleId),
+    Linkset = handle_signposting:build_linkset_json(SessionId, FileGuid, ShareId, HandleId, Offset),
     {ok, value, Linkset};
 
 get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = acl}}, _) ->

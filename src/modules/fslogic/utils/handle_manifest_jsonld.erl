@@ -6,18 +6,24 @@
 %%% @end
 %%%-------------------------------------------------------------------
 %%% @doc
-%%% Builds a JSON-LD content manifest for shared file resources.
+%%% Builds a JSON-LD content manifest for shared file resources
+%%% using Schema.org vocabulary.
 %%%
-%%% The manifest follows Schema.org vocabulary, producing a document
-%%% that describes the shared resource.
+%%% Root directory of a share becomes schema:Dataset with
+%%% schema:distribution (tar), schema:url (landing page) and
+%%% schema:hasPart (direct children, one level).
 %%%
-%%% For directories the top-level object is a schema:Dataset whose
-%%% schema:distribution contains only the actual downloadable forms of
-%%% the dataset (e.g. a tar archive).  The internal structure is
-%%% described via schema:hasPart - only direct children are listed
-%%% (one level).  Subdirectories appear as schema:Dataset entries
-%%% with a schema:url pointing to their own sub-manifest endpoint,
-%%% allowing crawlers to discover the full tree incrementally.
+%%% Nested directories become schema:Collection with
+%%% schema:encoding (tar) and schema:subjectOf (sub-manifest).
+%%% They do not carry schema:url.
+%%%
+%%% Regular files become schema:DataDownload with MIME type,
+%%% content URL and size.
+%%%
+%%% Directory manifests support paginated listing of children
+%%% with a fixed page size (see {@link share_content_listing}).
+%%% Pagination metadata is exposed using Hydra's
+%%% hydra:PartialCollectionView under hydra:view.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(handle_manifest_jsonld).
@@ -29,7 +35,7 @@
 -include_lib("ctool/include/logging.hrl").
 
 -export([
-    build_manifest/2
+    build_manifest/3
 ]).
 
 
@@ -40,11 +46,14 @@
 %%--------------------------------------------------------------------
 %% @doc
 %% Builds a JSON-LD manifest map for the given shared file.
+%% Offset controls pagination of directory children (ignored for
+%% regular files).
 %% @end
 %%--------------------------------------------------------------------
--spec build_manifest(session:id(), file_id:file_guid()) -> json_utils:json_map().
-build_manifest(SessionId, FileGuid) ->
-    ReqAttrs = [guid, name, type, size, mtime, creation_time],
+-spec build_manifest(session:id(), file_id:file_guid(), non_neg_integer()) ->
+    {json_utils:json_map(), #{binary() => binary()}}.
+build_manifest(SessionId, FileGuid, Offset) ->
+    ReqAttrs = [guid, name, type, size, mtime, creation_time, parent_guid],
     {ok, FileAttr} = ?lfm_check(lfm:stat(SessionId, ?FILE_REF(FileGuid), ReqAttrs)),
     {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
     ShareId = file_id:guid_to_share_id(FileGuid),
@@ -59,33 +68,40 @@ build_manifest(SessionId, FileGuid) ->
         type = FileType,
         size = Size,
         mtime = MTime,
-        creation_time = CreationTime
+        creation_time = CreationTime,
+        parent_guid = ParentGuid
     } = FileAttr,
     Context = #{
-        <<"schema">> => <<"https://schema.org/">>
+        <<"schema">> => <<"https://schema.org/">>,
+        <<"hydra">>  => <<"http://www.w3.org/ns/hydra/core#">>
     },
     Base = #{
         <<"@id">>                    => ResourceUrl,
-        <<"schema:url">>             => LandingUrl,
         <<"schema:name">>            => Name,
         <<"schema:description">>     => <<"Shared resource: ", Name/binary>>,
         <<"schema:identifier">>      => ObjectId,
         <<"schema:dateModified">>    => format_timestamp(MTime),
         <<"schema:dateCreated">>     => format_timestamp(CreationTime),
-        <<"schema:subjectOf">>       => #{<<"@id">> => ManifestUrl}
+        <<"schema:subjectOf">>       => #{
+            <<"@id">>                   => ManifestUrl,
+            <<"@type">>                 => <<"schema:CreativeWork">>,
+            <<"schema:encodingFormat">> => <<"application/ld+json">>
+        }
     },
-    DatasetObj = case FileType of
+    IsRoot = share_logic:is_share_root_file(FileGuid, ShareId),
+    {DatasetObj, PaginationHeaders} = case FileType of
         ?REGULAR_FILE_TYPE ->
-            build_regular_file_manifest(Base, Name, Size, DownloadUrl);
+            {build_regular_file_manifest(Base, Name, Size, DownloadUrl), #{}};
         ?DIRECTORY_TYPE ->
             build_directory_manifest(SessionId, FileGuid, Base,
-                OzDataPrefix, Size, DownloadUrl);
+                OzDataPrefix, Size, DownloadUrl, IsRoot, LandingUrl,
+                ParentGuid, ManifestUrl, Offset);
         _ ->
-            Base#{
+            {Base#{
                 <<"@type">>              => file_type_to_schema(FileType),
                 <<"schema:contentSize">> => format_size(Size),
                 <<"schema:contentUrl">>  => DownloadUrl
-            }
+            }, #{}}
     end,
     SelfDesc = #{
         <<"@id">>                   => ManifestUrl,
@@ -93,10 +109,10 @@ build_manifest(SessionId, FileGuid) ->
         <<"schema:encodingFormat">> => <<"application/ld+json">>,
         <<"schema:about">>          => #{<<"@id">> => ResourceUrl}
     },
-    #{
+    {#{
         <<"@context">> => Context,
         <<"@graph">>   => [DatasetObj, SelfDesc]
-    }.
+    }, PaginationHeaders}.
 
 
 %%%===================================================================
@@ -122,43 +138,51 @@ build_regular_file_manifest(Base, Name, Size, DownloadUrl) ->
 %% @private
 -spec build_directory_manifest(
     session:id(), file_id:file_guid(), json_utils:json_map(),
-    binary(), non_neg_integer() | undefined, binary()
-) -> json_utils:json_map().
+    binary(), non_neg_integer() | undefined, binary(), boolean(), binary(),
+    file_id:file_guid() | undefined, binary(), non_neg_integer()
+) -> {json_utils:json_map(), #{binary() => binary()}}.
 build_directory_manifest(SessionId, FileGuid, Base,
-                         OzDataPrefix, Size, DownloadUrl) ->
-    %% downloadable tar of the dataset
-    TarDist = #{
-        <<"@type">>                 => <<"schema:DataDownload">>,
+                         OzDataPrefix, Size, DownloadUrl, IsRoot, LandingUrl,
+                         ParentGuid, ManifestUrl, Offset) ->
+    {Children, HasMore} = share_content_listing:list_children_page(
+        SessionId, FileGuid, Offset, [guid, name, type, size]
+    ),
+    Parts = build_parts_shallow(Children, OzDataPrefix, maps:get(<<"@id">>, Base)),
+    TarRepr = #{
+        <<"@type">>                 => <<"schema:MediaObject">>,
         <<"schema:contentUrl">>     => DownloadUrl,
         <<"schema:encodingFormat">> => <<"application/x-tar">>,
         <<"schema:contentSize">>    => format_size(Size)
     },
-    {ok, Children, _} = ?lfm_check(lfm:get_children_attrs(
-        SessionId, ?FILE_REF(FileGuid),
-        #{tune_for_large_continuous_listing => false},
-        [guid, name, type, size]
-    )),
-    Parts = build_parts_shallow(Children, OzDataPrefix),
-    Base#{
-        <<"@type">>               => <<"schema:Dataset">>,
-        <<"schema:distribution">> => [TarDist],
-        <<"schema:hasPart">>      => Parts
-    }.
+    DirObj = case IsRoot of
+        true ->
+            %% Root - Dataset with distribution
+            Base#{
+                <<"@type">>               => [<<"schema:Dataset">>, <<"hydra:Collection">>],
+                <<"schema:url">>           => LandingUrl,
+                <<"schema:distribution">> => [TarRepr#{<<"@type">> => <<"schema:DataDownload">>}],
+                <<"schema:hasPart">>      => Parts
+            };
+        false ->
+            %% Nested directory - Collection with encoding and isPartOf
+            NestedBase = Base#{
+                <<"@type">>            => [<<"schema:Collection">>, <<"hydra:Collection">>],
+                <<"schema:encoding">>  => TarRepr,
+                <<"schema:hasPart">>   => Parts
+            },
+            maybe_add_is_part_of(NestedBase, ParentGuid, OzDataPrefix)
+    end,
+    DirObjWithView = maybe_add_hydra_view(DirObj, HasMore, ManifestUrl, Offset),
+    Headers = share_content_listing:build_pagination_headers(HasMore, ManifestUrl, Offset),
+    {DirObjWithView, Headers}.
 
 
 %% @private
-%% @doc
-%% Builds a shallow hasPart list from direct children file attrs.
-%%
-%% Subdirectories become `schema:Dataset` with `schema:subjectOf`
-%% linking to their own sub-manifest and `schema:distribution`
-%% with a TAR download.
-%% Regular files become `schema:DataDownload` with contentUrl,
-%% contentSize and encodingFormat.
-%% @end
--spec build_parts_shallow([#file_attr{}], binary()) ->
+%% @doc Builds hasPart list from direct children.
+%% Directories become schema:Collection, files become schema:DataDownload.
+-spec build_parts_shallow([#file_attr{}], binary(), binary()) ->
     [json_utils:json_map()].
-build_parts_shallow(Children, OzDataPrefix) ->
+build_parts_shallow(Children, OzDataPrefix, ParentResourceUrl) ->
     lists:filtermap(
         fun(#file_attr{guid = CG, name = CN, type = CT, size = CS}) ->
             {ok, CId} = file_id:guid_to_objectid(CG),
@@ -170,17 +194,22 @@ build_parts_shallow(Children, OzDataPrefix) ->
                     ChildDownloadUrl = <<ChildResourceUrl/binary, "/content">>,
                     {true, #{
                         <<"@id">>                 => ChildResourceUrl,
-                        <<"@type">>               => <<"schema:Dataset">>,
+                        <<"@type">>               => <<"schema:Collection">>,
                         <<"schema:name">>         => CN,
-                        <<"schema:description">>  => <<"Subset: ", CN/binary>>,
+                        <<"schema:description">>  => <<"Collection: ", CN/binary>>,
                         <<"schema:identifier">>   => CId,
-                        <<"schema:subjectOf">>    => #{<<"@id">> => SubManifestUrl},
-                        <<"schema:distribution">> => [#{
-                            <<"@type">>                 => <<"schema:DataDownload">>,
+                        <<"schema:isPartOf">>     => #{<<"@id">> => ParentResourceUrl},
+                        <<"schema:subjectOf">>    => #{
+                            <<"@id">>                   => SubManifestUrl,
+                            <<"@type">>                 => <<"schema:CreativeWork">>,
+                            <<"schema:encodingFormat">> => <<"application/ld+json">>
+                        },
+                        <<"schema:encoding">>     => #{
+                            <<"@type">>                 => <<"schema:MediaObject">>,
                             <<"schema:contentUrl">>     => ChildDownloadUrl,
                             <<"schema:encodingFormat">> => <<"application/x-tar">>,
                             <<"schema:contentSize">>    => format_size(CS)
-                        }]
+                        }
                     }};
                 ?REGULAR_FILE_TYPE ->
                     CUrl = <<ChildResourceUrl/binary, "/content">>,
@@ -204,6 +233,21 @@ build_parts_shallow(Children, OzDataPrefix) ->
 
 
 %% @private
+%% @doc Adds schema:isPartOf pointing to parent if ParentGuid is known.
+-spec maybe_add_is_part_of(json_utils:json_map(),
+    file_id:file_guid() | undefined, binary()) -> json_utils:json_map().
+maybe_add_is_part_of(Map, undefined, _OzDataPrefix) ->
+    Map;
+maybe_add_is_part_of(Map, ParentGuid, OzDataPrefix) ->
+    case file_id:guid_to_objectid(ParentGuid) of
+        {ok, ParentObjectId} ->
+            ParentUrl = <<OzDataPrefix/binary, ParentObjectId/binary>>,
+            Map#{<<"schema:isPartOf">> => #{<<"@id">> => ParentUrl}};
+        _ ->
+            Map
+    end.
+
+%% @private
 -spec format_timestamp(undefined | non_neg_integer()) -> null | binary().
 format_timestamp(undefined) ->
     null;
@@ -216,7 +260,47 @@ format_timestamp(Timestamp) ->
 format_size(undefined) ->
     null;
 format_size(Size) ->
-    integer_to_binary(Size).
+    <<(integer_to_binary(Size))/binary, " B">>.
+
+
+%% @private
+%% @doc Adds Hydra pagination metadata (hydra:PartialCollectionView)
+%% for the current directory page.  The view is always emitted for
+%% directories so that every page carries its position in the
+%% pagination sequence (first, previous, next).
+-spec maybe_add_hydra_view(json_utils:json_map(), boolean(), binary(),
+    non_neg_integer()) -> json_utils:json_map().
+maybe_add_hydra_view(DirObj, HasMore, ManifestUrl, Offset) ->
+    CurrentPageUrl = case Offset of
+        0 -> ManifestUrl;
+        _ ->
+            NextOffset = Offset - share_content_listing:page_limit(),
+            <<ManifestUrl/binary, "?offset=", (integer_to_binary(NextOffset))/binary>>
+    end,
+    View0 = #{
+        <<"@id">>         => CurrentPageUrl,
+        <<"@type">>       => <<"hydra:PartialCollectionView">>,
+        <<"hydra:first">> => #{<<"@id">> => ManifestUrl}
+    },
+    View1 = maybe_add_previous(View0, ManifestUrl, Offset),
+    View2 = case HasMore of
+        true ->
+            NextUrl = share_content_listing:next_page_url(ManifestUrl, Offset),
+            View1#{<<"hydra:next">> => #{<<"@id">> => NextUrl}};
+        false ->
+            View1
+    end,
+    DirObj#{<<"hydra:view">> => View2}.
+
+
+%% @private
+-spec maybe_add_previous(json_utils:json_map(), binary(), non_neg_integer()) ->
+    json_utils:json_map().
+maybe_add_previous(View, _ManifestUrl, 0) ->
+    View;
+maybe_add_previous(View, ManifestUrl, Offset) ->
+    PrevUrl = share_content_listing:prev_page_url(ManifestUrl, Offset),
+    View#{<<"hydra:previous">> => #{<<"@id">> => PrevUrl}}.
 
 
 %% @private

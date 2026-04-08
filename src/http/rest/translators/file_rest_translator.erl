@@ -51,11 +51,11 @@ get_response(#gri{aspect = As}, Result) when
 ->
     ?OK_REPLY(Result);
 
-get_response(#gri{aspect = manifest_jsonld}, Result) ->
-    ?OK_REPLY(Result);
-
-get_response(#gri{aspect = content_linkset}, Result) ->
-    ?OK_REPLY(Result);
+get_response(#gri{aspect = As}, {Body, Headers}) when
+    As =:= manifest_jsonld;
+    As =:= content_linkset
+->
+    #rest_resp{code = ?HTTP_200_OK, headers = Headers, body = Body};
 
 get_response(#gri{aspect = As}, RdfMetadata) when
     As =:= rdf_metadata;

@@ -20,10 +20,11 @@
 -include("graph_sync/provider_graph_sync.hrl").
 -include("proto/common/credentials.hrl").
 -include("modules/datastore/datastore_models.hrl").
+-include("modules/fslogic/fslogic_common.hrl").
 -include_lib("ctool/include/errors.hrl").
 
 
--export([get/2, get_public_data/2, get_handle/2]).
+-export([get/2, get_public_data/2, get_handle/2, is_share_root_file/2]).
 -export([force_fetch/1]).
 -export([create/7, update/3, delete/2]).
 
@@ -68,6 +69,21 @@ get_handle(SessionId, ShareId) ->
     case get_public_data(SessionId, ShareId) of
         {ok, #document{value = #od_share{handle = HandleId}}} -> {ok, HandleId};
         {error, _} = Error -> Error
+    end.
+
+
+%%--------------------------------------------------------------------
+%% @doc
+%% Returns true if FileGuid is the root file of the given share.
+%% @end
+%%--------------------------------------------------------------------
+-spec is_share_root_file(file_id:file_guid(), od_share:id()) -> boolean().
+is_share_root_file(FileGuid, ShareId) ->
+    case get_public_data(?GUEST_SESS_ID, ShareId) of
+        {ok, #document{value = #od_share{root_file = RootGuid}}} ->
+            file_id:guid_to_uuid(FileGuid) =:= file_id:guid_to_uuid(RootGuid);
+        {error, _} ->
+            false
     end.
 
 

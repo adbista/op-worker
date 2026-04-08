@@ -145,7 +145,8 @@ maybe_sync_first_file_block(_SessionId, _FileGuids) ->
 ) ->
     cowboy_req:req().
 handle_http_download(FileDownloadCode, SessionId, FileGuids, FollowSymlinks, InitialReq) ->
-    Req = add_headers_regulating_frame_ancestors(SessionId, InitialReq),
+    Req0 = add_headers_regulating_frame_ancestors(SessionId, InitialReq),
+    Req = maybe_add_signposting_link_header(FileGuids, Req0),
     FileAttrsList = lists_utils:foldl_while(fun (FileGuid, Acc) ->
         case lfm:stat(SessionId, ?FILE_REF(FileGuid, false)) of
             {ok, #file_attr{} = FileAttr} -> {cont, [FileAttr | Acc]};
@@ -197,6 +198,28 @@ handle_http_download(FileDownloadCode, SessionId, FileGuids, FollowSymlinks, Ini
                 FileDownloadCode, SessionId, FileAttrsList, TarballName, FollowSymlinks, Req
             )
     end.
+
+
+%%--------------------------------------------------------------------
+%% @private
+%% @doc
+%% For single-file/directory shared downloads, adds the FAIR Signposting
+%% `Link' header pointing to the file's linkset endpoint.  Only applied
+%% when the download targets exactly one resource with a share GUID.
+%% @end
+%%--------------------------------------------------------------------
+-spec maybe_add_signposting_link_header([file_id:file_guid()], cowboy_req:req()) ->
+    cowboy_req:req().
+maybe_add_signposting_link_header([FileGuid], Req) ->
+    case file_id:is_share_guid(FileGuid) of
+        true ->
+            LinkHeader = handle_signposting:build_signposting_link_header(FileGuid),
+            cowboy_req:set_resp_header(<<"link">>, LinkHeader, Req);
+        false ->
+            Req
+    end;
+maybe_add_signposting_link_header(_, Req) ->
+    Req.
 
 
 %%--------------------------------------------------------------------
