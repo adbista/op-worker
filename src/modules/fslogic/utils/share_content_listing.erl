@@ -30,8 +30,8 @@
 ]).
 
 %% Fixed page size — not configurable by the client.
-%% @TODO set back to 100 before merging
--define(LISTING_LIMIT, 3).
+%% @TODO set back to 1000 before merging
+-define(LISTING_LIMIT, 1000).
 
 
 %%%===================================================================

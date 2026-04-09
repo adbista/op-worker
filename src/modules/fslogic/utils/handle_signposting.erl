@@ -89,15 +89,24 @@ build_linkset_json(SessionId, FileGuid, ShareId, HandleId, Offset) ->
 
 %%--------------------------------------------------------------------
 %% @doc
-%% Returns the HTTP Link header value pointing to the file's linkset
-%% endpoint (FAIR Signposting Level 2, RFC 9264).
+%% Returns the HTTP Link header value for FAIR Signposting Level 1+2.
+%% Includes:
+%%   - `linkset` relation pointing to the file's linkset endpoint (RFC 9264),
+%%   - `collection` relation pointing to the share landing page.
+%% The ShareId is extracted directly from the share-scoped FileGuid,
+%% so no additional database lookups are required.
 %% @end
 %%--------------------------------------------------------------------
 -spec build_signposting_link_header(file_id:file_guid()) -> binary().
 build_signposting_link_header(FileGuid) ->
     {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
     LinksetUrl = oz_share_data_url(ObjectId, <<"/linkset">>),
-    <<"<", LinksetUrl/binary, ">; rel=\"linkset\"; type=\"application/linkset+json\"">>.
+    LinksetPart = <<"<", LinksetUrl/binary, ">; rel=\"linkset\"; type=\"application/linkset+json\"">>,
+    ShareId = file_id:guid_to_share_id(FileGuid),
+    OzUrl = oneprovider:get_oz_url(),
+    CollectionUrl = <<OzUrl/binary, "/share/", ShareId/binary>>,
+    CollectionPart = <<"<", CollectionUrl/binary, ">; rel=\"collection\"; type=\"text/html\"">>,
+    <<LinksetPart/binary, ", ", CollectionPart/binary>>.
 
 
 %%%===================================================================
@@ -168,23 +177,24 @@ collect_direct_children(SessionId, FileGuid, Offset) ->
     od_handle:id() | undefined, file_id:file_guid(),
     [json_utils:json_map()]) -> [signposting_tuple()].
 build_signposting_data(true = _IsRoot, 0 = _Offset, ShareId, HandleId, FileGuid, Items) ->
-    %% Root, first page - full scholarly object metadata + linkset per child dir
-    DirItems = [I || #{<<"type">> := <<"application/x-tar">>} = I <- Items],
+    %% Root, first page - full scholarly object metadata
     lists:flatten([
         build_cite_as_data(HandleId),
         build_type_data(),
         build_item_tuples(Items),
-        build_sub_linkset_tuples(DirItems),
         build_describedby(ShareId, HandleId),
-        build_content_describedby(FileGuid),
-        build_ro_crate_describedby(Items)
+        build_content_describedby(FileGuid)
     ]);
-build_signposting_data(_IsRoot, _Offset, _ShareId, _HandleId, _FileGuid, Items) ->
-    %% Continuation page (any root page with offset>0) or child - items + linksets for child dirs
-    DirItems = [I || #{<<"type">> := <<"application/x-tar">>} = I <- Items],
+build_signposting_data(false = _IsRoot, _Offset, ShareId, _HandleId, _FileGuid, Items) ->
+    %% Child resource - items + collection pointing to share root
     lists:flatten([
-        build_item_tuples(Items),
-        build_sub_linkset_tuples(DirItems)
+        build_collection_data(ShareId),
+        build_item_tuples(Items)
+    ]);
+build_signposting_data(true = _IsRoot, _Offset, _ShareId, _HandleId, _FileGuid, Items) ->
+    %% Root continuation page (offset > 0) - items only
+    lists:flatten([
+        build_item_tuples(Items)
     ]).
 
 %% @private
@@ -209,6 +219,14 @@ build_type_data() ->
         {<<"type">>, <<"https://schema.org/Dataset">>},
         {<<"type">>, <<"https://schema.org/AboutPage">>}
     ].
+
+%% @private
+%% @doc Builds a collection relation pointing to the share root landing page.
+-spec build_collection_data(od_share:id()) -> [signposting_tuple()].
+build_collection_data(ShareId) ->
+    OzUrl = oneprovider:get_oz_url(),
+    RootLanding = <<OzUrl/binary, "/share/", ShareId/binary>>,
+    [{<<"collection">>, RootLanding, <<"text/html">>}].
 
 %% @private
 %% @doc Converts item maps to signposting tuples.
@@ -263,27 +281,6 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
             []
     end.
 
-% %%--------------------------------------------------------------------
-% %% @private
-% %% @doc
-% %% Emits `linkset' relation links (in the landing page anchor) for
-% %% every directory child.  Each link points to the subdirectory's own
-% %% linkset endpoint so that crawlers can discover deeper levels.
-% %%
-% %% This is an extension beyond the FAIR Signposting Profile - the
-% %% `linkset' relation is registered in IANA and semantically correct
-%% @private
-%% @doc For each directory child, emits a linkset relation pointing to that
-%% child's own /linkset endpoint, per RFC 9264 §6 for hierarchical navigation.
-%% @end
-%%--------------------------------------------------------------------
--spec build_sub_linkset_tuples([json_utils:json_map()]) -> [signposting_tuple()].
-build_sub_linkset_tuples(DirItems) ->
-    lists:map(fun(#{<<"href">> := ContentHref} = Item) ->
-        LinksetUrl = content_url_to_linkset_url(ContentHref),
-        Title = maps:get(<<"title">>, Item, undefined),
-        {<<"linkset">>, LinksetUrl, <<"application/linkset+json">>, undefined, Title}
-    end, DirItems).
 
 %% @private
 -spec build_content_describedby(file_id:file_guid()) -> [signposting_tuple()].
@@ -292,28 +289,6 @@ build_content_describedby(FileGuid) ->
     ContentUrl = oz_share_data_url(ObjectId, <<"/content-manifest-jsonld">>),
     [{<<"describedby">>, ContentUrl, <<"application/ld+json">>}].
 
-%% @private
-%% @doc If ro-crate-metadata.json is among the children, emits
-%% a describedby link to it with RO-Crate profile.
--spec build_ro_crate_describedby([json_utils:json_map()]) -> [signposting_tuple()].
-build_ro_crate_describedby(Items) ->
-    case find_ro_crate_metadata_item(Items) of
-        undefined ->
-            [];
-        #{<<"href">> := Href} ->
-            [{<<"describedby">>, Href, <<"application/ld+json">>,
-              <<"https://w3id.org/ro/crate/1.2">>}]
-    end.
-
-%% @private
--spec find_ro_crate_metadata_item([json_utils:json_map()]) ->
-    json_utils:json_map() | undefined.
-find_ro_crate_metadata_item([]) ->
-    undefined;
-find_ro_crate_metadata_item([#{<<"title">> := <<"ro-crate-metadata.json">>} = Item | _]) ->
-    Item;
-find_ro_crate_metadata_item([_ | Rest]) ->
-    find_ro_crate_metadata_item(Rest).
 
 
 %%%===================================================================
