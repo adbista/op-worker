@@ -15,7 +15,7 @@
 %%%      - keywords, about (DefinedTerm refs), inLanguage
 %%%      - creator, contributor, publisher (Person / Organization)
 %%%      - license (hardcoded CC0), dcterms:rights (from IMO rights)
-%%%      - spatialCoverage (text from spatial/coverage)
+%%%      - spatialCoverage (text from spatial), dcterms:coverage
 %%%      - temporalCoverage, material (@id refs for URIs),
 %%%        dcterms:extent, encodingFormat, contentSize
 %%%      - dateCreated, dateModified, isBasedOn (sources)
@@ -26,7 +26,7 @@
 %%%   4. Data entities (File / MediaObject -> hasPart)
 %%%   5. Distribution entities (DataDownload -> distribution)
 %%%   6. WebPage entities (-> subjectOf)
-%%%   7. Relation entities (DataCite relationType -> schema.org)
+%%%   7. Relation entities (DataCite relationType -> schema.org, fallback dcterms:relation)
 %%%   8. Funding entities (Grant + funder Organization)
 %%%
 %%% Extended @context includes dcterms and prov prefixes.
@@ -177,21 +177,19 @@ add_descriptor(State, RootId) ->
 -spec add_root_dataset(graph_state(), #imo_record{}, binary()) -> graph_state().
 add_root_dataset(State0, Imo, RootId) ->
     Titles = safe_list(Imo#imo_record.titles),
+    {PrimaryTitle, AltNames} = select_dataset_titles(Titles),
 
     %% name (required)
-    Name = case first_defined_value(Titles, fun(#imo_title{value = V}) -> V end) of
+    Name = case PrimaryTitle of
         undefined -> <<"Untitled Dataset">>;
         N -> N
     end,
 
-    %% alternateName from remaining titles
-    AltNames = lists:filtermap(fun(#imo_title{value = V}) ->
-        case V of undefined -> false; _ -> {true, V} end
-    end, tl_safe(Titles)),
+    %% alternateName from all remaining non-empty titles
 
-    %% description (REQUIRED) - join all descriptions, last first
-    DescVals = lists:reverse([V || #imo_description{value = V} <-
-        safe_list(Imo#imo_record.descriptions), V =/= undefined]),
+    %% description (REQUIRED) - join all descriptions in source order
+    DescVals = [V || #imo_description{value = V} <-
+        safe_list(Imo#imo_record.descriptions), V =/= undefined, V =/= <<>>],
     Description = case DescVals of
         [] -> <<"No description available.">>;
         _ -> lists:foldl(fun(V, <<>>) -> V;
@@ -201,7 +199,10 @@ add_root_dataset(State0, Imo, RootId) ->
 
     %% datePublished (REQUIRED by RO-Crate 1.2)
     DatePublished = case choose_date_published(Imo) of
-        undefined -> <<"">>;
+        undefined ->
+            %% Keep RO-Crate valid even when source metadata omits publication dates.
+            {{Y, M, D}, _} = calendar:universal_time(),
+            iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D]));
         D -> D
     end,
 
@@ -267,10 +268,9 @@ add_root_dataset(State0, Imo, RootId) ->
     %% dcterms:rights from IMO rights
     D5 = add_rights_to_dataset(D4b, safe_list(Imo#imo_record.rights)),
 
-    %% spatialCoverage from spatial + coverage text values
+    %% spatialCoverage from spatial text values
     SpatialTexts = [V || #imo_term{value = V} <-
-        safe_list(Imo#imo_record.spatial) ++
-        safe_list(Imo#imo_record.coverage),
+        safe_list(Imo#imo_record.spatial),
         V =/= undefined],
 
     %% about - DefinedTerm refs for structured subjects (with value_uri)
@@ -290,6 +290,7 @@ add_root_dataset(State0, Imo, RootId) ->
         {<<"spatialCoverage">>, SpatialTexts},
         {<<"material">>, MaterialRefs},
         {<<"dcterms:extent">>, safe_list(Imo#imo_record.extent)},
+        {<<"dcterms:coverage">>, TermValues(Imo#imo_record.coverage)},
         {<<"about">>, AboutRefs},
         {<<"encodingFormat">>, TermValues(Imo#imo_record.formats)},
         {<<"contentSize">>, safe_list(Imo#imo_record.sizes)},
@@ -365,10 +366,10 @@ add_identifier_entities(State, Imo, RootId) ->
     State3 = set_on_root(State2, RootId, <<"identifier">>, lists:reverse(IdRefsRev)),
 
     %% cite-as: if there is a primary identifier with a resolvable URL,
-    %% set it directly on the root dataset as `url` (persistent citation link)
+    %% set it directly on the root dataset as `cite-as` (persistent citation link)
     maybe_set_cite_as(State3, Identifiers, RootId).
 
-%% @private Sets `url` on root dataset from the primary identifier
+%% @private Sets `cite-as` on root dataset from the primary identifier
 %% (is_primary = true) as the persistent citation link (cite-as).
 -spec maybe_set_cite_as(graph_state(), [#imo_identifier{}], binary()) ->
     graph_state().
@@ -382,7 +383,7 @@ maybe_set_cite_as(State, Identifiers, RootId) ->
     end, undefined, Identifiers),
     case PrimaryUrl of
         undefined -> State;
-        Url -> set_on_root(State, RootId, <<"url">>, Url)
+        Url -> set_on_root(State, RootId, <<"cite-as">>, Url)
     end.
 
 %% @private Attempts to build a resolvable URL from identifier value + type.
@@ -577,7 +578,8 @@ build_webpage_entity(State, Rep) ->
 
 %% @private
 %% @doc Maps imo_related_resource to schema.org properties on root.
-%% Each related resource becomes a CreativeWork entity.
+%% Mapped schema.org relations become CreativeWork entities.
+%% Unknown/missing relation types are preserved as dcterms:relation values.
 -spec add_relation_entities(graph_state(), #imo_record{}, binary()) ->
     graph_state().
 add_relation_entities(State, Imo, RootId) ->
@@ -585,8 +587,11 @@ add_relation_entities(State, Imo, RootId) ->
     lists:foldl(fun(#imo_related_resource{value = V, identifier_type = IT,
                                           relation_type = RT}, St) ->
         case {V, relation_type_to_property(RT)} of
-            {undefined, _} -> St;
-            {_, undefined} -> St;
+            {undefined, _} ->
+                St;
+            {RawVal, <<"dcterms:relation">>} ->
+                Val = normalize_entity_id(RawVal, IT),
+                append_to_root(St, RootId, <<"dcterms:relation">>, [as_link_or_text(Val)]);
             {RawVal, Property} ->
                 Val = normalize_entity_id(RawVal, IT),
                 Entity = #{
@@ -599,7 +604,9 @@ add_relation_entities(State, Imo, RootId) ->
     end, State, Relations).
 
 %% @private Maps DataCite relationType to a schema.org property.
--spec relation_type_to_property(undefined | binary()) -> undefined | binary().
+%% Unknown or missing relation types are preserved as dcterms:relation.
+-spec relation_type_to_property(undefined | binary()) -> binary().
+relation_type_to_property(undefined) -> <<"dcterms:relation">>;
 relation_type_to_property(<<"Cites">>) -> <<"citation">>;
 relation_type_to_property(<<"References">>) -> <<"citation">>;
 relation_type_to_property(<<"IsPartOf">>) -> <<"isPartOf">>;
@@ -611,7 +618,7 @@ relation_type_to_property(<<"IsIdenticalTo">>) -> <<"sameAs">>;
 relation_type_to_property(<<"IsDocumentedBy">>) -> <<"subjectOf">>;
 relation_type_to_property(<<"Documents">>) -> <<"about">>;
 relation_type_to_property(<<"IsSupplementTo">>) -> <<"isPartOf">>;
-relation_type_to_property(_) -> undefined.
+relation_type_to_property(_) -> <<"dcterms:relation">>.
 
 
 %%%===================================================================
@@ -730,8 +737,12 @@ add_common_rep_fields(Entity, Rep) ->
 -spec build_keywords(json_utils:json_map(), graph_state(),
     [#imo_subject{}]) -> {json_utils:json_map(), graph_state()}.
 build_keywords(Dataset, State, Subjects) ->
-    KW = [<<"Dataset">> | [V || #imo_subject{value = V} <- Subjects, V =/= undefined]],
-    {Dataset#{<<"keywords">> => KW}, State}.
+    KW = [V || #imo_subject{value = V} <- Subjects,
+        V =/= undefined, V =/= <<>>],
+    case KW of
+        [] -> {Dataset, State};
+        _ -> {Dataset#{<<"keywords">> => KW}, State}
+    end.
 
 %% @private Builds about refs - DefinedTerm @id references for subjects
 %% that have a value_uri (controlled vocabulary entries).
@@ -937,14 +948,42 @@ maybe_set(Key, List, Map) -> Map#{Key => List}.
 maybe_set_field(_Key, undefined, Map) -> Map;
 maybe_set_field(Key, Value, Map) -> Map#{Key => Value}.
 
-%% @private
-tl_safe([]) -> [];
-tl_safe([_ | T]) -> T.
-
 %% @private Converts undefined to [], leaves lists unchanged.
 -spec safe_list(undefined | list()) -> list().
 safe_list(undefined) -> [];
 safe_list(L) when is_list(L) -> L.
+
+%% @private Picks a primary title and remaining alternate titles.
+%% Primary title preference:
+%%   1. first non-AlternativeTitle
+%%   2. fallback: first non-empty title
+-spec select_dataset_titles([#imo_title{}]) -> {undefined | binary(), [binary()]}.
+select_dataset_titles(Titles) ->
+    TitlePairs = [{V, TT} || #imo_title{value = V, title_type = TT} <- Titles,
+        V =/= undefined, V =/= <<>>],
+    case take_first_non_alternative_title(TitlePairs) of
+        {undefined, []} ->
+            {undefined, []};
+        {undefined, [{Primary, _} | Rest]} ->
+            {Primary, [V || {V, _} <- Rest]};
+        {{Primary, _}, Rest} ->
+            {Primary, [V || {V, _} <- Rest]}
+    end.
+
+%% @private
+-spec take_first_non_alternative_title([{binary(), undefined | binary()}]) ->
+    {undefined | {binary(), undefined | binary()},
+        [{binary(), undefined | binary()}]}.
+take_first_non_alternative_title([]) ->
+    {undefined, []};
+take_first_non_alternative_title([{_V, TT} = Pair | T]) ->
+    case TT =:= <<"AlternativeTitle">> of
+        false ->
+            {Pair, T};
+        true ->
+            {Found, Rest} = take_first_non_alternative_title(T),
+            {Found, [Pair | Rest]}
+    end.
 
 %% @private Returns the first non-undefined value extracted by Fun from
 %% a list of records, or undefined if all are undefined/empty.
