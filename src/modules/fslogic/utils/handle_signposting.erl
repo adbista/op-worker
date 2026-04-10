@@ -20,6 +20,7 @@
 %%%
 %%% Child linkset (anchor = .../data/{ObjectId}/content):
 %%%   item (children if dir), collection (root landing page),
+%%%   describedby (own content-manifest-jsonld),
 %%%   reverse anchors (collection, linkset).
 %%%   No cite-as, type or share-level describedby.
 %%%
@@ -176,25 +177,27 @@ collect_direct_children(SessionId, FileGuid, Offset) ->
 -spec build_signposting_data(boolean(), non_neg_integer(), od_share:id(),
     od_handle:id() | undefined, file_id:file_guid(),
     [json_utils:json_map()]) -> [signposting_tuple()].
-build_signposting_data(true = _IsRoot, 0 = _Offset, ShareId, HandleId, FileGuid, Items) ->
+build_signposting_data(true = _IsRoot, 0 = Offset, ShareId, HandleId, FileGuid, Items) ->
     %% Root, first page - full scholarly object metadata
     lists:flatten([
         build_cite_as_data(HandleId),
         build_type_data(),
         build_item_tuples(Items),
         build_describedby(ShareId, HandleId),
-        build_content_describedby(FileGuid)
+        build_content_describedby(FileGuid, Offset)
     ]);
-build_signposting_data(false = _IsRoot, _Offset, ShareId, _HandleId, _FileGuid, Items) ->
+build_signposting_data(false = _IsRoot, Offset, ShareId, _HandleId, FileGuid, Items) ->
     %% Child resource - items + collection pointing to share root
     lists:flatten([
         build_collection_data(ShareId),
-        build_item_tuples(Items)
+        build_item_tuples(Items),
+        build_content_describedby(FileGuid, Offset)
     ]);
-build_signposting_data(true = _IsRoot, _Offset, _ShareId, _HandleId, _FileGuid, Items) ->
-    %% Root continuation page (offset > 0) - items only
+build_signposting_data(true = _IsRoot, Offset, _ShareId, _HandleId, FileGuid, Items) ->
+    %% Root continuation page (offset > 0) - items + own content-manifest-jsonld
     lists:flatten([
-        build_item_tuples(Items)
+        build_item_tuples(Items),
+        build_content_describedby(FileGuid, Offset)
     ]).
 
 %% @private
@@ -283,10 +286,16 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
 
 
 %% @private
--spec build_content_describedby(file_id:file_guid()) -> [signposting_tuple()].
-build_content_describedby(FileGuid) ->
+-spec build_content_describedby(file_id:file_guid(), non_neg_integer()) -> [signposting_tuple()].
+build_content_describedby(FileGuid, Offset) ->
     {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
-    ContentUrl = oz_share_data_url(ObjectId, <<"/content-manifest-jsonld">>),
+    BaseUrl = oz_share_data_url(ObjectId, <<"/content-manifest-jsonld">>),
+    ContentUrl = case Offset of
+        0 -> BaseUrl;
+        _ ->
+            OffsetBin = integer_to_binary(Offset),
+            <<BaseUrl/binary, "?offset=", OffsetBin/binary>>
+    end,
     [{<<"describedby">>, ContentUrl, <<"application/ld+json">>}].
 
 
