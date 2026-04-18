@@ -15,7 +15,7 @@
 %%%
 %%% Root linkset (anchor = /share/{ShareId}):
 %%%   cite-as, type (Dataset + AboutPage), item (children),
-%%%   describedby (JSON-LD, metadata XML, OAI-PMH),
+%%%   describedby (Schema.org JSON-LD, RO-Crate JSON-LD, metadata XML, OAI-PMH),
 %%%   reverse anchors (describes, collection, linkset).
 %%%
 %%% Child linkset (anchor = .../data/{ObjectId}/content):
@@ -260,26 +260,36 @@ build_handle_describedby(_ShareId, undefined, _OzUrl, _OzDomain) ->
     [];
 build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
     case handle_logic:get_public_data(?GUEST_SESS_ID, HandleId) of
-        {ok, #document{value = #od_handle{metadata_schema = undefined}}} ->
-            [];
-        {ok, #document{value = #od_handle{metadata_schema = Schema}}} ->
-            case handle_metadata_schema:format_to_path(Schema) of
-                undefined ->
+        {ok, #document{value = #od_handle{
+            metadata_schema = Schema,
+            metadata = Metadata
+        }}} when Schema =/= undefined, Metadata =/= undefined, Metadata =/= <<>> ->
+            case {
+                handle_metadata_schema:format_to_path(Schema),
+                handle_metadata_schema:schema_to_oai_pmh_prefix(Schema)
+            } of
+                {undefined, _} ->
                     [];
-                Path ->
+                {_, undefined} ->
+                    [];
+                {Path, OaiPrefix} ->
                     MimeType = handle_metadata_schema:schema_to_content_type(Schema),
-                    {DirectProfile, _OaiProfile} = handle_metadata_schema:schema_to_profiles(Schema),
+                    {DirectProfile, OaiProfile} = handle_metadata_schema:schema_to_profiles(Schema),
                     OaiId  = <<"oai:", OzDomain/binary, ":", HandleId/binary>>,
                     OaiEnc = http_utils:url_encode(OaiId),
                     OaiUrl = <<OzUrl/binary, "/oai_pmh?verb=GetRecord&identifier=",
-                               OaiEnc/binary, "&metadataPrefix=", Schema/binary>>,
+                               OaiEnc/binary, "&metadataPrefix=", OaiPrefix/binary>>,
                     DirectUrl = <<OzUrl/binary, "/share/", ShareId/binary,
                                   "/metadata/", Path/binary>>,
+                    RoCrateUrl = <<OzUrl/binary, "/share/", ShareId/binary, "/ro-crate-metadata">>,
                     [
+                        {<<"describedby">>, RoCrateUrl, <<"application/ld+json">>, <<"https://w3id.org/ro/crate">>},
                         {<<"describedby">>, DirectUrl, MimeType, DirectProfile},
-                        {<<"describedby">>, OaiUrl, <<"text/xml">>, undefined}
+                        {<<"describedby">>, OaiUrl, <<"text/xml">>, OaiProfile}
                     ]
             end;
+        {ok, _} ->
+            [];
         {error, _} ->
             []
     end.

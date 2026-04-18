@@ -19,7 +19,8 @@
 -export([
     format_to_path/1,
     schema_to_content_type/1,
-    schema_to_profiles/1
+    schema_to_profiles/1,
+    schema_to_oai_pmh_prefix/1
 ]).
 
 %% Canonical representation after stripping oai_ prefix aliases.
@@ -94,6 +95,23 @@ schema_to_profiles(Schema) ->
             {P, P};
         undefined ->
             {undefined, undefined}
+    end.
+
+%%--------------------------------------------------------------------
+%% @doc
+%% Returns a supported OAI-PMH metadataPrefix for a metadata schema.
+%% Used to build signposting links that point to OAI-PMH GetRecord.
+%% Returns undefined for unrecognized schemas.
+%% @end
+%%--------------------------------------------------------------------
+-spec schema_to_oai_pmh_prefix(binary()) -> binary() | undefined.
+schema_to_oai_pmh_prefix(Schema) ->
+    case normalize(Schema) of
+        dc -> <<"oai_dc">>;
+        datacite -> <<"oai_datacite">>;
+        openaire -> <<"oai_openaire">>;
+        edm -> <<"edm">>;
+        undefined -> undefined
     end.
 
 %%%===================================================================

@@ -121,7 +121,6 @@ handle_entity_deleted(GRI) ->
 %% @doc
 %% Called when the Oneprovider received a push info that an entity
 %% has been updated in Onezone.
-%% Currently reacts only to od_handle updates carrying a new IMO.
 %% Errors are logged, but ignored.
 %% @end
 %%--------------------------------------------------------------------
@@ -198,7 +197,5 @@ on_entity_deleted(_) ->
 %% NOTE: these procedures are run on a single cluster node.
 %% @private
 -spec on_entity_updated(gri:gri(), datastore:doc()) -> ok | no_return().
-on_entity_updated(#gri{type = od_handle, id = HandleId, aspect = instance}, Doc) ->
-    ro_crate_metadata_writer:handle_imo_update(HandleId, Doc);
 on_entity_updated(_, _) ->
     ok.

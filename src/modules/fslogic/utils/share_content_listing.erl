@@ -30,6 +30,7 @@
 ]).
 
 %% Fixed page size — not configurable by the client.
+%% TODO - change it to be 1000 on Production
 -define(LISTING_LIMIT, 1000).
 
 

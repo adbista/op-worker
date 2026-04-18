@@ -190,10 +190,6 @@
     metadata_schema :: od_handle:metadata_schema() | undefined,
     metadata :: od_handle:metadata() | undefined,
 
-    %% Serialised Intermediate Metadata Object produced by oz-worker
-    %% during metadata parsing. Binary-encoded #imo_record{}.
-    imo = <<>> :: od_handle:imo(),
-
     %% The share (resource) this handle is registered for.
     resource_id :: od_handle:resource_id() | undefined,
 

@@ -249,7 +249,6 @@ translate(#gri{type = od_handle, id = Id, aspect = instance, scope = private}, R
             public_handle = maps:get(<<"publicHandle">>, Result),
             metadata_schema = maps:get(<<"metadataSchema">>, Result),
             metadata = maps:get(<<"metadata">>, Result),
-            imo = maps:get(<<"imo">>, Result, <<>>),
             resource_id = maps:get(<<"resourceId">>, Result, undefined),
             handle_service = maps:get(<<"handleServiceId">>, Result)
         }
@@ -262,7 +261,6 @@ translate(#gri{type = od_handle, id = Id, aspect = instance, scope = public}, Re
             public_handle = maps:get(<<"publicHandle">>, Result),
             metadata_schema = maps:get(<<"metadataSchema">>, Result),
             metadata = maps:get(<<"metadata">>, Result),
-            imo = maps:get(<<"imo">>, Result, <<>>),
             handle_service = maps:get(<<"handleServiceId">>, Result)
         }
     };
