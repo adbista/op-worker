@@ -31,10 +31,11 @@
 -type metadata_schema() :: binary().
 -type metadata() :: binary().
 -type timestamp() :: calendar:datetime().
+-type detached_ro_crate() :: binary().
 
 -export_type([id/0, record/0, doc/0, diff/0]).
 -export_type([resource_type/0, resource_id/0, public_handle/0]).
--export_type([metadata_schema/0, metadata/0, timestamp/0]).
+-export_type([metadata_schema/0, metadata/0, timestamp/0, detached_ro_crate/0]).
 
 -define(CTX, #{
     model => ?MODULE,

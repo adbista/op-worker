@@ -193,6 +193,8 @@
     %% The share (resource) this handle is registered for.
     resource_id :: od_handle:resource_id() | undefined,
 
+    detached_ro_crate :: od_handle:detached_ro_crate() | undefined,
+
     % Direct relations to other entities
     handle_service :: od_handle_service:id() | undefined,
 

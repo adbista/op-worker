@@ -72,6 +72,11 @@ build_linkset_json(SessionId, FileGuid, ShareId, HandleId, Offset) ->
     AnchorUrl   = resolve_anchor_url(IsRoot, FileGuid, ShareId, OzUrl),
     RootLanding = <<OzUrl/binary, "/share/", ShareId/binary>>,
     {Items, HasMore} = build_all_items(SessionId, FileGuid, Offset),
+    %% Standard=true mode is currently disabled.
+    %% {Items, HasMore} = case Standard of
+    %%     true -> {collect_all_descendants(SessionId, FileGuid), false};
+    %%     false -> build_all_items(SessionId, FileGuid, Offset)
+    %% end,
     SignData    = build_signposting_data(IsRoot, Offset, ShareId, HandleId, FileGuid, Items),
 
     Grouped = lists:foldl(fun(Tuple, Acc) ->
@@ -167,6 +172,60 @@ collect_direct_children(SessionId, FileGuid, Offset) ->
             end
         end, Children),
     {Items, HasMore}.
+
+
+%% @private
+%% @doc Recursively collects item maps for all descendants of a directory.
+%% Used when ?standard=true to produce a flat list of all nested files.
+%%-spec collect_all_descendants(session:id(), file_id:file_guid()) ->
+%%    [json_utils:json_map()].
+%%collect_all_descendants(SessionId, FileGuid) ->
+%%    {ok, FileAttr} = ?lfm_check(lfm:stat(SessionId, ?FILE_REF(FileGuid), [type, name])),
+%%    case FileAttr#file_attr.type of
+%%        ?DIRECTORY_TYPE ->
+%%            collect_all_descendants_acc(SessionId, FileGuid, [], oz_share_data_prefix());
+%%        _ ->
+%%            {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
+%%            ContentUrl = oz_share_data_url(ObjectId, <<"/content">>),
+%%            {MimeT, MimeS, _} = cow_mimetypes:all(FileAttr#file_attr.name),
+%%            [#{<<"href">> => ContentUrl,
+%%               <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
+%%               <<"title">> => FileAttr#file_attr.name}]
+%%    end.
+%%
+%%%% @private
+%%-spec collect_all_descendants_acc(session:id(), file_id:file_guid(),
+%%    [json_utils:json_map()], binary()) -> [json_utils:json_map()].
+%%collect_all_descendants_acc(SessionId, DirGuid, Acc, OzDataPrefix) ->
+%%    {ok, Children, _Token} = ?lfm_check(lfm:get_children_attrs(
+%%        SessionId, ?FILE_REF(DirGuid),
+%%        #{offset => 0, limit => 16#FFFFFFFF, tune_for_large_continuous_listing => false},
+%%        [guid, name, type]
+%%    )),
+%%    {NewItems, SubDirs} = lists:foldl(
+%%        fun(#file_attr{guid = CG, name = CN, type = CT}, {Items, Dirs}) ->
+%%            {ok, ChildId} = file_id:guid_to_objectid(CG),
+%%            ChildUrl = <<OzDataPrefix/binary, ChildId/binary, "/content">>,
+%%            case CT of
+%%                ?DIRECTORY_TYPE ->
+%%                    Item = #{<<"href">> => ChildUrl,
+%%                             <<"type">> => <<"application/x-tar">>,
+%%                             <<"title">> => CN},
+%%                    {[Item | Items], [CG | Dirs]};
+%%                ?REGULAR_FILE_TYPE ->
+%%                    {MimeT, MimeS, _} = cow_mimetypes:all(CN),
+%%                    Item = #{<<"href">> => ChildUrl,
+%%                             <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
+%%                             <<"title">> => CN},
+%%                    {[Item | Items], Dirs};
+%%                _ ->
+%%                    {Items, Dirs}
+%%            end
+%%        end, {[], []}, Children),
+%%    Acc2 = NewItems ++ Acc,
+%%    lists:foldl(fun(SubDirGuid, A) ->
+%%        collect_all_descendants_acc(SessionId, SubDirGuid, A, OzDataPrefix)
+%%    end, Acc2, SubDirs).
 
 
 %%%===================================================================

@@ -212,5 +212,16 @@ routes() -> [
             aspect = content_linkset,
             scope = public
         }
+    }},
+    %% Export RO-Crate aggregated from per-file/per-folder JSON metadata fragments
+    {<<"/data/:id/ro-crate-export">>, rest_handler, #rest_req{
+        method = 'GET',
+        produces = [<<"application/json">>, <<"application/ld+json">>],
+        b_gri = #b_gri{
+            type = op_file,
+            id = ?OBJECTID_BINDING(id),
+            aspect = ro_crate_export,
+            scope = public
+        }
     }}
 ].

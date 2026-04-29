@@ -249,6 +249,7 @@ translate(#gri{type = od_handle, id = Id, aspect = instance, scope = private}, R
             public_handle = maps:get(<<"publicHandle">>, Result),
             metadata_schema = maps:get(<<"metadataSchema">>, Result),
             metadata = maps:get(<<"metadata">>, Result),
+            detached_ro_crate = utils:null_to_undefined(maps:get(<<"detachedRoCrate">>, Result, undefined)),
             resource_id = maps:get(<<"resourceId">>, Result, undefined),
             handle_service = maps:get(<<"handleServiceId">>, Result)
         }
@@ -261,6 +262,7 @@ translate(#gri{type = od_handle, id = Id, aspect = instance, scope = public}, Re
             public_handle = maps:get(<<"publicHandle">>, Result),
             metadata_schema = maps:get(<<"metadataSchema">>, Result),
             metadata = maps:get(<<"metadata">>, Result),
+            detached_ro_crate = utils:null_to_undefined(maps:get(<<"detachedRoCrate">>, Result, undefined)),
             handle_service = maps:get(<<"handleServiceId">>, Result)
         }
     };

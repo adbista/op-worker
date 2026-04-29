@@ -53,7 +53,8 @@ get_response(#gri{aspect = As}, Result) when
 
 get_response(#gri{aspect = As}, {Body, Headers}) when
     As =:= manifest_jsonld;
-    As =:= content_linkset
+    As =:= content_linkset;
+    As =:= ro_crate_export
 ->
     #rest_resp{code = ?HTTP_200_OK, headers = Headers, body = Body};
 
