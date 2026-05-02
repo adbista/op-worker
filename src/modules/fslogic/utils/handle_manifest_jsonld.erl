@@ -13,17 +13,21 @@
 %%% schema:distribution (tar), schema:url (landing page) and
 %%% schema:hasPart (direct children, one level).
 %%%
-%%% Nested directories become schema:Collection with
-%%% schema:encoding (tar) and schema:subjectOf (sub-manifest).
-%%% They do not carry schema:url.
+%%% Nested directories become schema:Dataset with
+%%% schema:distribution (tar) and schema:subjectOf (sub-manifest).
 %%%
-%%% Regular files become schema:DataDownload with MIME type,
+%%% Regular files become schema:MediaObject with MIME type,
 %%% content URL and size.
 %%%
 %%% Directory manifests support paginated listing of children
 %%% with a fixed page size (see {@link share_content_listing}).
 %%% Pagination metadata is exposed using Hydra's
 %%% hydra:PartialCollectionView under hydra:view.
+%%% 
+%%% PLEASE NOTE!!
+%%% This should be treated as a dynamically generated fallback for files/directories.
+%%% Firstly, we need to check jsonld metadata within the resource, and append it to this manifest.
+%%% That is because we don't know proper terms for the resource, and we don't want to lose them by generating a generic manifest.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(handle_manifest_jsonld).
@@ -128,7 +132,7 @@ build_regular_file_manifest(Base, Name, Size, DownloadUrl) ->
     {MimeType, MimeSubtype, _} = cow_mimetypes:all(Name),
     MediaType = <<MimeType/binary, "/", MimeSubtype/binary>>,
     Base#{
-        <<"@type">>                 => <<"schema:DataDownload">>,
+        <<"@type">>                 => <<"schema:MediaObject">>,
         <<"schema:contentUrl">>     => DownloadUrl,
         <<"schema:contentSize">>    => format_size(Size),
         <<"schema:encodingFormat">> => MediaType
@@ -149,7 +153,7 @@ build_directory_manifest(SessionId, FileGuid, Base,
     ),
     Parts = build_parts_shallow(Children, OzDataPrefix, maps:get(<<"@id">>, Base)),
     TarRepr = #{
-        <<"@type">>                 => <<"schema:MediaObject">>,
+        <<"@type">>                 => <<"schema:DataDownload">>,
         <<"schema:contentUrl">>     => DownloadUrl,
         <<"schema:encodingFormat">> => <<"application/x-tar">>,
         <<"schema:contentSize">>    => format_size(Size)
@@ -166,8 +170,8 @@ build_directory_manifest(SessionId, FileGuid, Base,
         false ->
             %% Nested directory - Collection with encoding and isPartOf
             NestedBase = Base#{
-                <<"@type">>            => [<<"schema:Collection">>, <<"hydra:Collection">>],
-                <<"schema:encoding">>  => TarRepr,
+                <<"@type">>            => [<<"schema:Dataset">>, <<"hydra:Collection">>],
+                <<"schema:distribution">>  => [TarRepr],
                 <<"schema:hasPart">>   => Parts
             },
             maybe_add_is_part_of(NestedBase, ParentGuid, OzDataPrefix)
@@ -194,9 +198,9 @@ build_parts_shallow(Children, OzDataPrefix, ParentResourceUrl) ->
                     ChildDownloadUrl = <<ChildResourceUrl/binary, "/content">>,
                     {true, #{
                         <<"@id">>                 => ChildResourceUrl,
-                        <<"@type">>               => <<"schema:Collection">>,
+                        <<"@type">>               => <<"schema:Dataset">>,
                         <<"schema:name">>         => CN,
-                        <<"schema:description">>  => <<"Collection: ", CN/binary>>,
+                        <<"schema:description">>  => <<"Directory: ", CN/binary>>,
                         <<"schema:identifier">>   => CId,
                         <<"schema:isPartOf">>     => #{<<"@id">> => ParentResourceUrl},
                         <<"schema:subjectOf">>    => #{
@@ -204,8 +208,8 @@ build_parts_shallow(Children, OzDataPrefix, ParentResourceUrl) ->
                             <<"@type">>                 => <<"schema:CreativeWork">>,
                             <<"schema:encodingFormat">> => <<"application/ld+json">>
                         },
-                        <<"schema:encoding">>     => #{
-                            <<"@type">>                 => <<"schema:MediaObject">>,
+                        <<"schema:distribution">>     => #{
+                            <<"@type">>                 => <<"schema:DataDownload">>,
                             <<"schema:contentUrl">>     => ChildDownloadUrl,
                             <<"schema:encodingFormat">> => <<"application/x-tar">>,
                             <<"schema:contentSize">>    => format_size(CS)
@@ -217,7 +221,7 @@ build_parts_shallow(Children, OzDataPrefix, ParentResourceUrl) ->
                     MType = <<MimeT/binary, "/", MimeS/binary>>,
                     {true, #{
                         <<"@id">>                   => ChildResourceUrl,
-                        <<"@type">>                 => <<"schema:DataDownload">>,
+                        <<"@type">>                 => <<"schema:MediaObject">>,
                         <<"schema:name">>           => CN,
                         <<"schema:identifier">>     => CId,
                         <<"schema:contentUrl">>     => CUrl,
@@ -274,8 +278,7 @@ maybe_add_hydra_view(DirObj, HasMore, ManifestUrl, Offset) ->
     CurrentPageUrl = case Offset of
         0 -> ManifestUrl;
         _ ->
-            NextOffset = Offset - share_content_listing:page_limit(),
-            <<ManifestUrl/binary, "?offset=", (integer_to_binary(NextOffset))/binary>>
+            <<ManifestUrl/binary, "?offset=", (integer_to_binary(Offset))/binary>>
     end,
     View0 = #{
         <<"@id">>         => CurrentPageUrl,
@@ -306,5 +309,5 @@ maybe_add_previous(View, ManifestUrl, Offset) ->
 %% @private
 -spec file_type_to_schema(onedata_file:type()) -> binary().
 file_type_to_schema(?REGULAR_FILE_TYPE) -> <<"schema:MediaObject">>;
-file_type_to_schema(?DIRECTORY_TYPE)    -> <<"schema:Collection">>;
+file_type_to_schema(?DIRECTORY_TYPE)    -> <<"schema:Dataset">>;
 file_type_to_schema(_)                  -> <<"schema:DigitalDocument">>.
