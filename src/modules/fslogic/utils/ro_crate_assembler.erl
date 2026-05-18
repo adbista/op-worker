@@ -10,22 +10,35 @@
 %%% file/directory tree. Per-file/per-folder fragments are stored as
 %%% JSON xattrs (?JSON_METADATA_KEY) and merged into a single crate.
 %%%
-%%% Supported fragment shapes per file/folder:
+%%% Each fragment is expected to be a small standalone RO-Crate that
+%%% describes the file/folder it lives on. Its `@graph' typically
+%%% contains:
 %%%
-%%%   * single JSON-LD node (the file/folder *is* this node), e.g.
+%%%   * the `ro-crate-metadata.json' descriptor and a `./' root
+%%%     Dataset listing the materialized entity — both describe the
+%%%     wrapper crate and are DISCARDED here (our aggregated crate
+%%%     gets its own descriptor + root Dataset emitted at the end);
 %%%
-%%%       {"@id": "https://...cars.json", "@type": "File",
-%%%        "name": "cars.json", "encodingFormat": "application/json"}
+%%%   * the "materialized" entity (typically `@type: File' or
+%%%     `Dataset') whose `@id' equals the Onedata objectid of the
+%%%     file/folder this fragment describes — this is the entity
+%%%     representing the actual content within Onedata;
 %%%
-%%%   * full crate-like document `{"@graph": [...], "@context": ...}'
-%%%     containing a metadata descriptor and the dataset itself
-%%%     (the dataset is identified via descriptor.about), e.g. the
-%%%     root folder fragment;
+%%%   * accompanying entities (provenance sources, CreateActions,
+%%%     SoftwareApplications, Organizations, etc.) referenced from
+%%%     the materialized entity or from each other.
 %%%
-%%%   * flat list of nodes (a Dataset accompanied by Organizations,
-%%%     DataDownloads, etc.) — the "primary" node is the one the
-%%%     file/folder represents (Dataset/File/CreativeWork picked
-%%%     heuristically), the rest is added to the graph as-is.
+%%% Per-fragment rewriting:
+%%%
+%%%   * the materialized entity's `@id' is rewritten from the bare
+%%%     objectid to the OZ-routed URL `<OzData>/<ObjectId>';
+%%%   * its `contentUrl' (when it pointed back to the objectid)
+%%%     becomes the downloadable URL `<OzData>/<ObjectId>/content';
+%%%   * every reference to the old objectid found anywhere in the
+%%%     fragment (e.g. `CreateAction.result.@id') is rewritten via
+%%%     the same rename map;
+%%%   * all other entities are preserved verbatim (their original
+%%%     `@id's — usually external URLs — are kept).
 %%%
 %%% Aggregation rules:
 %%%
@@ -33,23 +46,15 @@
 %%%     each filesystem node is visited once (visited-by-guid set);
 %%%   * accumulator: map keyed by node `@id', so the same JSON-LD
 %%%     entity referenced from multiple files (e.g. a publisher
-%%%     Organization) is included only once (visited-by-id set);
-%%%   * the per-file primary node @id is what the parent folder's
-%%%     `hasPart' refers to — user-defined @ids (URLs) are honoured;
-%%%   * `hasPart' is auto-populated only when the user did not
-%%%     supply one for that folder (so distribution-only datasets
-%%%     are kept intact);
+%%%     Organization) is included only once (first-seen wins);
+%%%   * `hasPart' on each folder's materialized entity is
+%%%     auto-populated with the children's materialized `@id's
+%%%     (append + dedup — user-declared entries are preserved);
 %%%   * a missing per-file fragment falls back to a synthetic node
-%%%     built from file attributes (analogous to the JSON-LD content
-%%%     manifest fallback);
+%%%     built from file attributes;
 %%%   * a missing root fragment falls back to the detached RO-Crate
 %%%     cached on the corresponding od_handle (synced from Onezone
 %%%     via Graph Sync; see od_handle.detached_ro_crate).
-%%%
-%%% The output `@context' / metadata descriptor are always emitted
-%%% by this module; any descriptor inside a user fragment is
-%%% discarded (its `about.@id' is still used to identify the
-%%% fragment's primary node).
 %%% @end
 %%%-------------------------------------------------------------------
 -module(ro_crate_assembler).
@@ -122,14 +127,14 @@ export_ro_crate(SessionId, RootFileGuid, HandleId) ->
     {RootPrimaryId0, State1} = traverse(RootAttr, State0),
 
     %% Root-level fallback: if nothing user-supplied was found at the
-    %% dataset root, replace it with the detached RO-Crate cached on
-    %% the handle (synchronized from Onezone via Graph Sync).
+    %% dataset root, treat the detached RO-Crate cached on the handle
+    %% (synchronized from Onezone via Graph Sync) as the root's fragment.
     {RootPrimaryId, FinalState} =
         case sets:is_element(RootPrimaryId0, maps:get(user_supplied, State1)) of
             true ->
                 {RootPrimaryId0, State1};
             false ->
-                apply_handle_fallback(HandleId, RootPrimaryId0, State1)
+                apply_handle_fallback(HandleId, RootAttr, RootPrimaryId0, State1)
         end,
 
     Nodes = maps:get(nodes, FinalState),
@@ -237,207 +242,129 @@ normalize_fragment(_) ->
 
 
 %% @private
-%% @doc Decides which canonical `@id' represents this file/folder,
-%% rewrites the fragment's primary node and all references to it,
-%% and inserts the result into the accumulator.
+%% @doc Ingests a fragment for a single file/folder.
 %%
-%% Rewriting rules (per fragment):
-%%   * Primary entity (Dataset / File / CreativeWork) gets the
-%%     OZ-routed `@id': `<OzData>/<ObjectId>' for Datasets,
-%%     `.../content' otherwise.
-%%   * Every additional `File' / `DataDownload'
-%%     in the fragment also gets the OZ-routed `<.../content>' as
-%%     its `@id' — they describe the same physical file at the
-%%     download level. Their original (external) `@id' is recorded
-%%     as `prov:wasDerivedFrom' for traceability.
-%%   * `contentUrl' and `identifier' are stripped from any rewritten
-%%     node; for `DataDownload' nodes `contentUrl' is then re-set to
-%%     the new (downloadable) `@id' — the only entity type where
-%%     `contentUrl' carries useful information.
-%%   * All references of the form `{"@id": Old, ...}' (including
-%%     deeply nested ones, e.g. `distribution.@id') are rewritten
-%%     within the fragment based on the rename map above.
-%%   * Other entities (`Organization', `Person', `CreativeWork'
-%%     license, etc.) are kept verbatim and merged across fragments
-%%     by `@id' (see `upsert_node/3').
+%% The "materialized entity" is the node whose `@id' equals the
+%% file's Onedata objectid (as binary). That entity represents the
+%% file/folder itself within the user-supplied crate; its `@id'
+%% gets rewritten to the OZ-routed URL `<OzData>/<ObjectId>' and
+%% its `contentUrl' (if it pointed back to the objectid) is rewritten
+%% to the downloadable URL `<OzData>/<ObjectId>/content'.
+%%
+%% Every other reference to the old objectid found anywhere in the
+%% fragment (e.g. `CreateAction.result.@id') is rewritten via the
+%% same rename map.
+%%
+%% Skipped entities:
+%%   * the `ro-crate-metadata.json' descriptor (we emit our own);
+%%   * the `./' root Dataset (it describes the wrapper crate, not
+%%     the materialized entity — our aggregated dataset becomes the
+%%     new root via the descriptor we emit at the end).
+%%
+%% All remaining entities are merged into the global accumulator,
+%% deduplicated by `@id' (first-seen wins — see {@link upsert_node/3}).
 -spec ingest_fragment(#file_attr{},
     none | {single, map()} | {graph, [map()]}, state()) ->
     {binary(), state()}.
 ingest_fragment(Attr, none, State) ->
-    %% No user fragment — fallback synthesises the primary node from
-    %% raw file attributes; type is decided from the filesystem.
-    NewId = canonical_id_for_attr(Attr, State),
+    %% No user fragment — synthesize a minimal node from filesystem attrs.
+    NewId = canonical_id(Attr, State),
     Fallback = build_fallback_node(NewId, Attr),
     {NewId, upsert_node(NewId, Fallback, State)};
 
 ingest_fragment(Attr, {single, Node}, State) ->
-    Type = type_of(Node),
-    OldId = maps:get(<<"@id">>, Node, undefined),
-    NewId = canonical_id(Attr, Type, State),
-    Rewritten = finalize_rewritten_node(Node, OldId, NewId, Type),
-    {NewId, upsert_user_node(NewId, Rewritten, State)};
+    ingest_fragment(Attr, {graph, [Node]}, State);
 
-ingest_fragment(Attr, {graph, Nodes}, State0) ->
-    %% Drop the metadata descriptor (we always emit our own); learn
-    %% the primary id from descriptor.about if present.
-    {DescriptorAbout, NonDescriptorNodes} = extract_descriptor_about(Nodes),
-    OldPrimaryId = pick_primary_id(DescriptorAbout, NonDescriptorNodes,
-        undefined),
-    PrimaryNode = find_node_by_id(NonDescriptorNodes, OldPrimaryId),
-    PrimaryType = case PrimaryNode of
-        undefined -> undefined;
-        N -> type_of(N)
-    end,
-    NewPrimaryId = canonical_id(Attr, PrimaryType, State0),
-    %% All downloadable entities (DataDownload / File)
-    %% within the fragment share the same physical bytes — the
-    %% file's `<.../content>' URL.
-    DownloadableNewId = canonical_id(Attr, <<"DataDownload">>, State0),
-    Rename = build_rename_map(NonDescriptorNodes, OldPrimaryId,
-        NewPrimaryId, DownloadableNewId),
-    State1 = lists:foldl(
-        fun(N, S) ->
-            ingest_graph_node(N, Rename, S)
-        end, State0, NonDescriptorNodes),
-    %% Ensure the primary node exists even if it was not in the list
-    %% (e.g. only the descriptor + Organizations were present).
-    State2 = case maps:is_key(NewPrimaryId, maps:get(nodes, State1)) of
-        true -> State1;
-        false -> upsert_user_node(NewPrimaryId,
-            #{<<"@id">> => NewPrimaryId}, State1)
-    end,
-    {NewPrimaryId, State2}.
-
-
-%% @private
-%% @doc Builds `OldId => NewId' map covering the primary entity and
-%% all downloadable entities (DataDownload / File)
-%% found in the fragment. Anonymous nodes (no `@id') and the primary
-%% node itself are handled by the caller.
--spec build_rename_map([map()], binary() | undefined, binary(), binary()) ->
-    #{binary() => binary()}.
-build_rename_map(Nodes, OldPrimaryId, NewPrimaryId, DownloadableNewId) ->
-    Init = case OldPrimaryId of
-        undefined -> #{};
-        _ -> #{OldPrimaryId => NewPrimaryId}
-    end,
-    lists:foldl(
-        fun(Node, Acc) ->
-            case maps:get(<<"@id">>, Node, undefined) of
-                undefined -> Acc;
-                Id when Id =:= OldPrimaryId -> Acc;
-                Id ->
-                    case is_downloadable_type(type_of(Node)) of
-                        true -> Acc#{Id => DownloadableNewId};
-                        false -> Acc
-                    end
-            end
-        end, Init, Nodes).
-
-
-%% @private
-%% @doc Inserts a single node from a graph fragment into the
-%% accumulator, applying both the @id-rewrite (if the node is in
-%% the rename map) and a deep rewrite of every nested reference
-%% (e.g. `distribution.@id', `publisher.@id', …).
--spec ingest_graph_node(map(), #{binary() => binary()}, state()) -> state().
-ingest_graph_node(Node, Rename, State) ->
-    case maps:get(<<"@id">>, Node, undefined) of
+ingest_fragment(#file_attr{guid = Guid} = Attr, {graph, Nodes}, State) ->
+    {ok, ObjectIdBin} = file_id:guid_to_objectid(Guid),
+    NewId = canonical_id(Attr, State),
+    DownloadUrl = download_url(Attr, State),
+    %% Drop wrapper-crate metadata: the descriptor and the `./' Dataset.
+    Filtered = [N || N <- Nodes, not is_skipped_node(N)],
+    %% Pull out the materialized entity (if present in the fragment).
+    {MaterializedOpt, OtherNodes} = take_materialized(Filtered, ObjectIdBin),
+    Materialized = case MaterializedOpt of
         undefined ->
-            %% Anonymous node — cannot be deduplicated nor referenced.
-            State;
-        OldId ->
-            %% First rewrite all internal references via the rename map
-            %% (distribution.@id, publisher.@id, etc.). Skip the node's
-            %% own `@id' here — finalize_rewritten_node sets it.
-            BodyRewritten = rewrite_references_with_map(
-                maps:remove(<<"@id">>, Node), Rename),
-            Type = type_of(Node),
-            NewId = maps:get(OldId, Rename, OldId),
-            Final = finalize_rewritten_node(
-                BodyRewritten#{<<"@id">> => OldId}, OldId, NewId, Type),
-            upsert_user_node(NewId, Final, State)
-    end.
-
-
-%% @private
-%% @doc Sets `@id' to NewId, drops `contentUrl' and `identifier'.
-%% When the id actually changes, records `prov:wasDerivedFrom' with
-%% the original id so the rewrite is traceable. For DataDownload
-%% entities, `contentUrl' is re-set to the new (downloadable) `@id'
-%% — the only place the field carries actionable info now that the
-%% id is itself dereferenceable.
--spec finalize_rewritten_node(map(), binary() | undefined, binary(), term()) ->
-    map().
-finalize_rewritten_node(Node, OldId, NewId, Type) ->
-    Stripped = maps:without([<<"contentUrl">>, <<"identifier">>],
-        Node#{<<"@id">> => NewId}),
-    WithProv = case OldId of
-        undefined -> Stripped;
-        NewId -> Stripped;
-        _ -> Stripped#{<<"prov:wasDerivedFrom">> => #{<<"@id">> => OldId}}
+            %% Fragment didn't include the materialized entity itself
+            %% — synthesize one so the file is still anchored.
+            build_fallback_node(NewId, Attr);
+        Node ->
+            rewrite_materialized(Node, NewId, DownloadUrl, ObjectIdBin)
     end,
-    case is_data_download_type(Type) of
-        true  -> WithProv#{<<"contentUrl">> => NewId};
-        false -> WithProv
+    %% Deep-rewrite every remaining entity's references via the rename map.
+    Rename = #{ObjectIdBin => NewId},
+    RewrittenOthers = [rewrite_references_with_map(N, Rename) || N <- OtherNodes],
+    State1 = upsert_user_node(NewId, Materialized, State),
+    State2 = lists:foldl(
+        fun(N, S) ->
+            case maps:get(<<"@id">>, N, undefined) of
+                undefined -> S;  %% anonymous node — cannot dedup
+                Id -> upsert_node(Id, N, S)
+            end
+        end, State1, RewrittenOthers),
+    {NewId, State2}.
+
+
+%% @private
+%% @doc Skips wrapper-crate metadata: the RO-Crate metadata
+%% descriptor and the `./' root Dataset. Everything else is kept.
+-spec is_skipped_node(map()) -> boolean().
+is_skipped_node(#{<<"@id">> := ?METADATA_DESCRIPTOR_ID}) -> true;
+is_skipped_node(#{<<"@id">> := <<"./">>}) -> true;
+is_skipped_node(#{<<"conformsTo">> := #{<<"@id">> := ?RO_CRATE_CONFORMS_TO}}) -> true;
+is_skipped_node(_) -> false.
+
+
+%% @private
+%% @doc Picks the node whose `@id' equals the file's objectid (the
+%% "materialized" entity) and returns it together with the remaining
+%% list. When no such node exists, returns `{undefined, Nodes}'.
+-spec take_materialized([map()], binary()) ->
+    {map() | undefined, [map()]}.
+take_materialized(Nodes, ObjectIdBin) ->
+    take_materialized(Nodes, ObjectIdBin, []).
+
+take_materialized([], _ObjectIdBin, Acc) ->
+    {undefined, lists:reverse(Acc)};
+take_materialized([#{<<"@id">> := Id} = N | Rest], Id, Acc) ->
+    {N, lists:reverse(Acc, Rest)};
+take_materialized([N | Rest], Id, Acc) ->
+    take_materialized(Rest, Id, [N | Acc]).
+
+
+%% @private
+%% @doc Rewrites the materialized entity:
+%%   * `@id' becomes the OZ-routed URL (NewId);
+%%   * `contentUrl' that pointed back to the objectid becomes the
+%%     downloadable URL (`NewId/content'); other `contentUrl' values
+%%     (e.g. an external URL) are preserved as-is.
+%% Other fields (name, encodingFormat, prov:*, etc.) are carried
+%% over verbatim.
+-spec rewrite_materialized(map(), binary(), binary(), binary()) -> map().
+rewrite_materialized(Node, NewId, DownloadUrl, OldObjectId) ->
+    N1 = Node#{<<"@id">> => NewId},
+    case maps:get(<<"contentUrl">>, N1, undefined) of
+        OldObjectId -> N1#{<<"contentUrl">> => DownloadUrl};
+        _           -> N1
     end.
 
 
 %% @private
--spec is_downloadable_type(term()) -> boolean().
-is_downloadable_type(undefined) -> false;
-is_downloadable_type(T) when is_binary(T) ->
-    lists:member(T, [<<"File">>, <<"DataDownload">>]);
-is_downloadable_type(L) when is_list(L) ->
-    lists:any(fun is_downloadable_type/1, L);
-is_downloadable_type(_) -> false.
-
-%% @private
--spec is_data_download_type(term()) -> boolean().
-is_data_download_type(undefined) -> false;
-is_data_download_type(T) when is_binary(T) -> T =:= <<"DataDownload">>;
-is_data_download_type(L) when is_list(L) -> lists:member(<<"DataDownload">>, L);
-is_data_download_type(_) -> false.
-
-
-%% @private
-%% @doc Returns the OZ-routed canonical `@id' for the file/folder,
-%% choosing the `/content' suffix based on whether the entity is a
-%% Dataset (no suffix) or a downloadable resource (with suffix).
--spec canonical_id(#file_attr{}, term(), state()) -> binary().
-canonical_id(#file_attr{guid = Guid}, PrimaryType,
-             #{oz_data_prefix := OzDataPrefix}) ->
+%% @doc Canonical OZ-routed `@id' for the file/folder. Both files
+%% and folders use the bare `<OzData>/<ObjectId>' form — the
+%% `/content' suffix expresses the downloadable representation and
+%% lives in `contentUrl' (see {@link download_url/2}).
+-spec canonical_id(#file_attr{}, state()) -> binary().
+canonical_id(#file_attr{guid = Guid}, #{oz_data_prefix := OzDataPrefix}) ->
     {ok, ObjectId} = file_id:guid_to_objectid(Guid),
-    Base = <<OzDataPrefix/binary, ObjectId/binary>>,
-    case is_dataset_type(PrimaryType) of
-        true  -> Base;
-        false -> <<Base/binary, "/content">>
-    end.
+    <<OzDataPrefix/binary, ObjectId/binary>>.
+
 
 %% @private
--spec canonical_id_for_attr(#file_attr{}, state()) -> binary().
-canonical_id_for_attr(#file_attr{type = ?DIRECTORY_TYPE} = Attr, State) ->
-    canonical_id(Attr, <<"Dataset">>, State);
-canonical_id_for_attr(Attr, State) ->
-    canonical_id(Attr, <<"File">>, State).
-
-%% @private
--spec type_of(map()) -> term().
-type_of(Node) -> maps:get(<<"@type">>, Node, undefined).
-
-%% @private
--spec is_dataset_type(term()) -> boolean().
-is_dataset_type(undefined) -> false;
-is_dataset_type(T) when is_binary(T) -> T =:= <<"Dataset">>;
-is_dataset_type(Ts) when is_list(Ts) -> lists:member(<<"Dataset">>, Ts);
-is_dataset_type(_) -> false.
-
-%% @private
--spec find_node_by_id([map()], binary() | undefined) -> map() | undefined.
-find_node_by_id(_Nodes, undefined) -> undefined;
-find_node_by_id([], _) -> undefined;
-find_node_by_id([#{<<"@id">> := Id} = N | _], Id) -> N;
-find_node_by_id([_ | Rest], Id) -> find_node_by_id(Rest, Id).
+-spec download_url(#file_attr{}, state()) -> binary().
+download_url(#file_attr{guid = Guid}, #{oz_data_prefix := OzDataPrefix}) ->
+    {ok, ObjectId} = file_id:guid_to_objectid(Guid),
+    <<OzDataPrefix/binary, ObjectId/binary, "/content">>.
 
 %% @private
 %% @doc Deep-walk: replace every nested map's `@id' value found in
@@ -458,79 +385,6 @@ rewrite_references_with_map(L, Rename) when is_list(L) ->
     [rewrite_references_with_map(E, Rename) || E <- L];
 rewrite_references_with_map(Other, _Rename) ->
     Other.
-
-
-%% @private
-%% @doc Pulls out the metadata descriptor (if any) and returns
-%% `{AboutId | undefined, RemainingNodes}'.
--spec extract_descriptor_about([map()]) -> {binary() | undefined, [map()]}.
-extract_descriptor_about(Nodes) ->
-    {DescriptorOpt, Rest} = lists:foldr(
-        fun(N, {DescAcc, RestAcc}) ->
-            case is_metadata_descriptor(N) of
-                true  -> {N, RestAcc};
-                false -> {DescAcc, [N | RestAcc]}
-            end
-        end, {undefined, []}, Nodes),
-    AboutId = case DescriptorOpt of
-        undefined -> undefined;
-        Desc ->
-            case maps:get(<<"about">>, Desc, undefined) of
-                #{<<"@id">> := AId} -> AId;
-                _ -> undefined
-            end
-    end,
-    {AboutId, Rest}.
-
-
-%% @private
--spec is_metadata_descriptor(map()) -> boolean().
-is_metadata_descriptor(#{<<"@id">> := ?METADATA_DESCRIPTOR_ID}) ->
-    true;
-is_metadata_descriptor(#{<<"conformsTo">> := #{<<"@id">> := CT}})
-    when CT =:= ?RO_CRATE_CONFORMS_TO ->
-    true;
-is_metadata_descriptor(_) ->
-    false.
-
-
-%% @private
-%% @doc Picks the @id that represents this filesystem entity:
-%%  1. descriptor.about.@id, if present;
-%%  2. else first Dataset/File/CreativeWork node;
-%%  3. else first node with an @id;
-%%  4. else the supplied default (may be `undefined').
--spec pick_primary_id(binary() | undefined, [map()], binary() | undefined) ->
-    binary() | undefined.
-pick_primary_id(AboutId, _Nodes, _Default) when AboutId =/= undefined ->
-    AboutId;
-pick_primary_id(undefined, Nodes, Default) ->
-    case first_node_of_type(Nodes, [<<"Dataset">>, <<"File">>, <<"CreativeWork">>]) of
-        {ok, #{<<"@id">> := Id}} -> Id;
-        _ ->
-            case [Id || #{<<"@id">> := Id} <- Nodes] of
-                [Id | _] -> Id;
-                [] -> Default
-            end
-    end.
-
-
-%% @private
--spec first_node_of_type([map()], [binary()]) -> {ok, map()} | none.
-first_node_of_type([], _) -> none;
-first_node_of_type([N | Rest], Types) ->
-    case node_type_matches(N, Types) of
-        true -> {ok, N};
-        false -> first_node_of_type(Rest, Types)
-    end.
-
--spec node_type_matches(map(), [binary()]) -> boolean().
-node_type_matches(#{<<"@type">> := T}, Types) when is_binary(T) ->
-    lists:member(T, Types);
-node_type_matches(#{<<"@type">> := Ts}, Types) when is_list(Ts) ->
-    lists:any(fun(T) -> lists:member(T, Types) end, Ts);
-node_type_matches(_, _) ->
-    false.
 
 
 %%%===================================================================
@@ -569,53 +423,40 @@ maybe_auto_fill_has_part(ParentId, ChildIds,
 %%%===================================================================
 
 %% @private
-%% @doc If the dataset root has no user-supplied metadata, replace
-%% the synthetic root node with the dataset entity from the cached
-%% detached RO-Crate (Graph-Sync replicated od_handle.detached_ro_crate).
-%% Other entities from the detached crate are folded into the
-%% accumulator (deduplicated by @id, never overriding existing
-%% nodes that came from per-file fragments).
--spec apply_handle_fallback(od_handle:id() | undefined, binary(), state()) ->
-    {binary(), state()}.
-apply_handle_fallback(undefined, RootId, State) ->
+%% @doc If the dataset root has no user-supplied metadata, treat the
+%% detached RO-Crate cached on the corresponding od_handle as if it
+%% were the root file's fragment (parsed via {@link ingest_fragment/3}).
+%%
+%% Children's `hasPart' entries computed by the DFS for the synthetic
+%% root are preserved and re-attached to the handle-derived materialized
+%% root entity (which replaces the synthetic one).
+-spec apply_handle_fallback(od_handle:id() | undefined, #file_attr{},
+    binary(), state()) -> {binary(), state()}.
+apply_handle_fallback(undefined, _RootAttr, RootId, State) ->
     {RootId, State};
-apply_handle_fallback(HandleId, RootId, State) ->
+apply_handle_fallback(HandleId, RootAttr, RootId, State) ->
     case fetch_detached_ro_crate(HandleId) of
         none ->
             {RootId, State};
         {ok, Map} ->
-            Nodes = case Map of
-                #{<<"@graph">> := G} when is_list(G) ->
-                    [N || N <- G, is_map(N)];
-                _ -> []
-            end,
-            {AboutId, NonDesc} = extract_descriptor_about(Nodes),
-            NewRootId = pick_primary_id(AboutId, NonDesc, RootId),
-            CurrentNodes = maps:get(nodes, State),
-            %% Capture children listing computed by the DFS for the
-            %% synthetic root so it can be re-attached to the new
-            %% (handle-derived) root entity.
-            OldRootHasPart = case maps:find(RootId, CurrentNodes) of
-                {ok, OldRoot} -> maps:get(<<"hasPart">>, OldRoot, undefined);
-                error -> undefined
-            end,
-            %% Drop the synthetic root node first.
-            CurrentNodes2 = maps:remove(RootId, CurrentNodes),
-            State2 = State#{nodes => CurrentNodes2},
-            %% Merge each entity from the detached crate, but never
-            %% overwrite a node already present (per-file fragments
-            %% from non-root paths win).
-            State3 = lists:foldl(
-                fun(#{<<"@id">> := Id} = N, S) ->
-                        merge_if_absent(Id, N, S);
-                   (_, S) -> S
-                end, State2, NonDesc),
-            %% Re-inject hasPart on the new root entity — the detached
-            %% RO-Crate from oz-worker doesn't know our share's tree
-            %% layout, so we surface it here. Never overwrite a
-            %% hasPart already declared by the detached crate itself.
-            State4 = inject_has_part_if_absent(NewRootId, OldRootHasPart, State3),
-            {NewRootId, State4}
+            case normalize_fragment(Map) of
+                none ->
+                    {RootId, State};
+                Fragment ->
+                    Nodes = maps:get(nodes, State),
+                    %% Capture hasPart computed by the DFS for the
+                    %% synthetic root before discarding it.
+                    OldRootHasPart = case maps:find(RootId, Nodes) of
+                        {ok, OldRoot} -> maps:get(<<"hasPart">>, OldRoot, undefined);
+                        error -> undefined
+                    end,
+                    %% Drop the synthetic root so the handle-derived
+                    %% materialized entity wins on upsert.
+                    State1 = State#{nodes => maps:remove(RootId, Nodes)},
+                    {NewRootId, State2} = ingest_fragment(RootAttr, Fragment, State1),
+                    State3 = inject_has_part_if_absent(NewRootId, OldRootHasPart, State2),
+                    {NewRootId, State3}
+            end
     end.
 
 
@@ -700,15 +541,6 @@ upsert_user_node(Id, Node, #{user_supplied := US} = State) ->
     State1#{user_supplied => sets:add_element(Id, US)}.
 
 
-%% @private
--spec merge_if_absent(binary(), map(), state()) -> state().
-merge_if_absent(Id, Node, #{nodes := Nodes} = State) ->
-    case maps:is_key(Id, Nodes) of
-        true -> State;
-        false -> State#{nodes => Nodes#{Id => Node}}
-    end.
-
-
 %%%===================================================================
 %%% Internal - fallbacks & helpers
 %%%===================================================================
@@ -750,7 +582,11 @@ build_fallback_node(NodeId, #file_attr{
     case Type of
         ?REGULAR_FILE_TYPE ->
             {MimeT, MimeS, _} = cow_mimetypes:all(Name),
-            Base3#{<<"encodingFormat">> => <<MimeT/binary, "/", MimeS/binary>>};
+            DownloadUrl = <<NodeId/binary, "/content">>,
+            Base3#{
+                <<"encodingFormat">> => <<MimeT/binary, "/", MimeS/binary>>,
+                <<"contentUrl">>     => DownloadUrl
+            };
         _ ->
             Base3
     end.
