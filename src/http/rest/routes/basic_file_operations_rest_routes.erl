@@ -191,8 +191,8 @@ routes() -> [
             scope = private
         }
     }},
-    %% Get file content manifest JSON-LD
-    {<<"/data/:id/content-manifest-jsonld">>, rest_handler, #rest_req{
+    %% Get file manifest JSON-LD
+    {<<"/data/:id/manifest-jsonld">>, rest_handler, #rest_req{
         method = 'GET',
         produces = [<<"application/json">>, <<"application/ld+json">>],
         b_gri = #b_gri{

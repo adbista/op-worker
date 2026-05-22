@@ -20,7 +20,7 @@
 %%%
 %%% Child linkset (anchor = .../data/{ObjectId}/content):
 %%%   item (children if dir), collection (root landing page),
-%%%   describedby (own content-manifest-jsonld),
+%%%   describedby (own manifest-jsonld),
 %%%   reverse anchors (collection, linkset).
 %%%   No cite-as, type or share-level describedby.
 %%%
@@ -177,6 +177,7 @@ collect_direct_children(SessionId, FileGuid, Offset) ->
 %% @private
 %% @doc Recursively collects item maps for all descendants of a directory.
 %% Used when ?standard=true to produce a flat list of all nested files.
+%% NOW COMMENTED OUT! SHOULD NOT BE USED ON PRODUCTION, BUT CODE LEFT TO SHOW HOW IT WOULD WORK.
 %%-spec collect_all_descendants(session:id(), file_id:file_guid()) ->
 %%    [json_utils:json_map()].
 %%collect_all_descendants(SessionId, FileGuid) ->
@@ -253,7 +254,7 @@ build_signposting_data(false = _IsRoot, Offset, ShareId, _HandleId, FileGuid, It
         build_content_describedby(FileGuid, Offset)
     ]);
 build_signposting_data(true = _IsRoot, Offset, _ShareId, _HandleId, FileGuid, Items) ->
-    %% Root continuation page (offset > 0) - items + own content-manifest-jsonld
+    %% Root continuation page (offset > 0) - items + own manifest-jsonld
     lists:flatten([
         build_item_tuples(Items),
         build_content_describedby(FileGuid, Offset)
@@ -358,7 +359,7 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
 -spec build_content_describedby(file_id:file_guid(), non_neg_integer()) -> [signposting_tuple()].
 build_content_describedby(FileGuid, Offset) ->
     {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
-    BaseUrl = oz_share_data_url(ObjectId, <<"/content-manifest-jsonld">>),
+    BaseUrl = oz_share_data_url(ObjectId, <<"/manifest-jsonld">>),
     ContentUrl = case Offset of
         0 -> BaseUrl;
         _ ->

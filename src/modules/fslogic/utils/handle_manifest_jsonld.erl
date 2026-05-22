@@ -6,7 +6,7 @@
 %%% @end
 %%%-------------------------------------------------------------------
 %%% @doc
-%%% Builds a JSON-LD content manifest for shared file resources
+%%% Builds a JSON-LD manifest for shared file resources
 %%% using Schema.org vocabulary.
 %%%
 %%% Root directory of a share becomes schema:Dataset with
@@ -66,7 +66,7 @@ build_manifest(SessionId, FileGuid, Offset) ->
     OzDataPrefix = <<OzUrl/binary, "/api/v3/onezone/shares/data/">>,
     ResourceUrl = <<OzDataPrefix/binary, ObjectId/binary>>,
     DownloadUrl = <<ResourceUrl/binary, "/content">>,
-    ManifestUrl = <<ResourceUrl/binary, "/content-manifest-jsonld">>,
+    ManifestUrl = <<ResourceUrl/binary, "/manifest-jsonld">>,
     #file_attr{
         name = Name,
         type = FileType,
@@ -193,8 +193,7 @@ build_parts_shallow(Children, OzDataPrefix, ParentResourceUrl) ->
             ChildResourceUrl = <<OzDataPrefix/binary, CId/binary>>,
             case CT of
                 ?DIRECTORY_TYPE ->
-                    SubManifestUrl = <<ChildResourceUrl/binary,
-                                       "/content-manifest-jsonld">>,
+                    SubManifestUrl = <<ChildResourceUrl/binary, "/manifest-jsonld">>,
                     ChildDownloadUrl = <<ChildResourceUrl/binary, "/content">>,
                     {true, #{
                         <<"@id">>                 => ChildResourceUrl,
