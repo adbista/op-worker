@@ -341,7 +341,7 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
                                OaiEnc/binary, "&metadataPrefix=", OaiPrefix/binary>>,
                     DirectUrl = <<OzUrl/binary, "/share/", ShareId/binary,
                                   "/metadata/", Path/binary>>,
-                    RoCrateUrl = <<OzUrl/binary, "/share/", ShareId/binary, "/ro-crate-metadata">>,
+                    RoCrateUrl = <<OzUrl/binary, "/share/", ShareId/binary, "/ro-crate-metadata.json">>,
                     [
                         {<<"describedby">>, RoCrateUrl, <<"application/ld+json">>, <<"https://w3id.org/ro/crate">>},
                         {<<"describedby">>, DirectUrl, MimeType, DirectProfile},

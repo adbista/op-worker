@@ -213,8 +213,8 @@ routes() -> [
             scope = public
         }
     }},
-    %% Export RO-Crate aggregated from per-file/per-folder JSON metadata fragments
-    {<<"/data/:id/ro-crate-export">>, rest_handler, #rest_req{
+    %% Export detached RO-Crate aggregated from per-file/per-folder JSON metadata fragments
+    {<<"/data/:id/detached-ro-crate-export">>, rest_handler, #rest_req{
         method = 'GET',
         produces = [<<"application/json">>, <<"application/ld+json">>],
         b_gri = #b_gri{
