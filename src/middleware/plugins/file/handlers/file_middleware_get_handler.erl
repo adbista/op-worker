@@ -82,9 +82,9 @@ assert_operation_supported(archive_recall_progress, private)         -> ok;
 assert_operation_supported(archive_recall_log, private)              -> ok;
 assert_operation_supported(api_samples, public)                      -> ok;
 assert_operation_supported(api_samples, private)                     -> ok;
-assert_operation_supported(manifest_jsonld, public)                  -> ok;
+assert_operation_supported(jsonld_manifest, public)                  -> ok;
 assert_operation_supported(content_linkset, public)                   -> ok;
-assert_operation_supported(ro_crate_export, public)                  -> ok;
+assert_operation_supported(detached_ro_crate, public)                -> ok;
 assert_operation_supported(dir_size_stats_collection_schema, public) -> ok;
 assert_operation_supported({dir_size_stats_collection, _}, private)  -> ok;
 assert_operation_supported(_, _)                                     -> throw(?ERROR_NOT_SUPPORTED).
@@ -173,20 +173,26 @@ data_spec(#op_req{gri = #gri{aspect = symlink_target, scope = Sc}}) -> #{
     }
 };
 
-data_spec(#op_req{gri = #gri{aspect = manifest_jsonld}}) ->
-    #{required => #{id => {binary, guid}},
-      optional => #{<<"offset">> => {integer, {not_lower_than, 0}}}};
+data_spec(#op_req{gri = #gri{aspect = jsonld_manifest}}) ->
+    #{
+        required => #{id => {binary, guid}},
+        optional => #{
+            <<"offset">> => {integer, {not_lower_than, 0}}
+        }
+    };
 
 data_spec(#op_req{gri = #gri{aspect = content_linkset}}) ->
-    #{required => #{id => {binary, guid}},
-      optional => #{
-          <<"offset">> => {integer, {not_lower_than, 0}}
-          %% Standard=true mode is currently disabled.
-          %% <<"standard">> => {boolean, any}
-      }};
+    #{
+        required => #{id => {binary, guid}},
+        optional => #{
+            <<"offset">> => {integer, {not_lower_than, 0}}
+        }
+    };
 
-data_spec(#op_req{gri = #gri{aspect = ro_crate_export}}) ->
-    #{required => #{id => {binary, guid}}};
+data_spec(#op_req{gri = #gri{aspect = detached_ro_crate}}) ->
+    #{
+        required => #{id => {binary, guid}}
+    };
 
 data_spec(#op_req{gri = #gri{aspect = As}}) when
     As =:= distribution;
@@ -269,9 +275,9 @@ authorize(#op_req{gri = #gri{id = FileGuid, aspect = As, scope = public}}, _) wh
     As =:= rdf_metadata;
     As =:= symlink_value;
     As =:= symlink_target;
-    As =:= manifest_jsonld;
+    As =:= jsonld_manifest;
     As =:= content_linkset;
-    As =:= ro_crate_export;
+    As =:= detached_ro_crate;
     As =:= api_samples
 ->
     file_id:is_share_guid(FileGuid);
@@ -348,9 +354,9 @@ validate(#op_req{gri = #gri{id = Guid, aspect = As}}, _) when
     As =:= archive_recall_details;
     As =:= archive_recall_progress;
     As =:= archive_recall_log;
-    As =:= manifest_jsonld;
+    As =:= jsonld_manifest;
     As =:= content_linkset;
-    As =:= ro_crate_export;
+    As =:= detached_ro_crate;
     As =:= api_samples;
     element(1, As) =:= dir_size_stats_collection
 ->
@@ -484,7 +490,7 @@ get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = rdf_met
 
     {ok, value, mi_file_metadata:get_custom_metadata(Auth#auth.session_id, FileRef, rdf, [], false)};
 
-get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = manifest_jsonld}}, _) ->
+get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = jsonld_manifest}}, _) ->
     Offset = maps:get(<<"offset">>, Data, 0),
     Manifest = handle_manifest_jsonld:build_manifest(Auth#auth.session_id, FileGuid, Offset),
     {ok, value, Manifest};
@@ -492,24 +498,12 @@ get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = manifes
 get(#op_req{auth = Auth, data = Data, gri = #gri{id = FileGuid, aspect = content_linkset}}, _) ->
     SessionId = Auth#auth.session_id,
     Offset = maps:get(<<"offset">>, Data, 0),
-    %% Standard=true mode is currently disabled.
-    %% Standard = maps:get(<<"standard">>, Data, false),
-    ShareId = file_id:guid_to_share_id(FileGuid),
-    HandleId = case share_logic:get_handle(?GUEST_SESS_ID, ShareId) of
-        {ok, HId} -> HId;
-        {error, _} -> undefined
-    end,
-    Linkset = handle_signposting:build_linkset_json(SessionId, FileGuid, ShareId, HandleId, Offset),
+    Linkset = share_signposting:build_linkset_json(SessionId, FileGuid, Offset),
     {ok, value, Linkset};
 
-get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = ro_crate_export}}, _) ->
+get(#op_req{auth = Auth, gri = #gri{id = FileGuid, aspect = detached_ro_crate}}, _) ->
     SessionId = Auth#auth.session_id,
-    ShareId = file_id:guid_to_share_id(FileGuid),
-    HandleId = case share_logic:get_handle(?GUEST_SESS_ID, ShareId) of
-        {ok, HId} -> HId;
-        {error, _} -> undefined
-    end,
-    RoCrate = ro_crate_assembler:export_ro_crate(SessionId, FileGuid, HandleId),
+    RoCrate = ro_crate_assembler:export_ro_crate(SessionId, FileGuid),
     Body = json_utils:encode(RoCrate, [pretty]),
     Headers = #{
         <<"content-type">> => <<"application/ld+json">>,

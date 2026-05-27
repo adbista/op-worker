@@ -213,7 +213,7 @@ handle_http_download(FileDownloadCode, SessionId, FileGuids, FollowSymlinks, Ini
 maybe_add_signposting_link_header([FileGuid], Req) ->
     case file_id:is_share_guid(FileGuid) of
         true ->
-            LinkHeader = handle_signposting:build_signposting_link_header(FileGuid),
+            LinkHeader = share_signposting:build_signposting_link_header(FileGuid),
             cowboy_req:set_resp_header(<<"link">>, LinkHeader, Req);
         false ->
             Req

@@ -72,11 +72,6 @@ get_handle(SessionId, ShareId) ->
     end.
 
 
-%%--------------------------------------------------------------------
-%% @doc
-%% Returns true if FileGuid is the root file of the given share.
-%% @end
-%%--------------------------------------------------------------------
 -spec is_share_root_file(file_id:file_guid(), od_share:id()) -> boolean().
 is_share_root_file(FileGuid, ShareId) ->
     case get_public_data(?GUEST_SESS_ID, ShareId) of

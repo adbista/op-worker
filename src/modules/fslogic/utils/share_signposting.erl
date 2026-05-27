@@ -30,7 +30,7 @@
 %%% @see https://signposting.org/FAIR/
 %%% @end
 %%%-------------------------------------------------------------------
--module(handle_signposting).
+-module(share_signposting).
 -author("Adam Bista").
 
 -include("middleware/middleware.hrl").
@@ -42,7 +42,7 @@
 
 
 -export([
-    build_linkset_json/5,
+    build_linkset_json/3,
     build_signposting_link_header/1
 ]).
 
@@ -63,20 +63,16 @@
 %% regular files).
 %% @end
 %%--------------------------------------------------------------------
--spec build_linkset_json(session:id(), file_id:file_guid(),
-    od_share:id(), od_handle:id() | undefined, non_neg_integer()) ->
+-spec build_linkset_json(session:id(), file_id:file_guid(), non_neg_integer()) ->
     {json_utils:json_map(), #{binary() => binary()}}.
-build_linkset_json(SessionId, FileGuid, ShareId, HandleId, Offset) ->
+build_linkset_json(SessionId, FileGuid, Offset) ->
+    ShareId     = file_id:guid_to_share_id(FileGuid),
     OzUrl       = oneprovider:get_oz_url(),
     IsRoot      = share_logic:is_share_root_file(FileGuid, ShareId),
+    HandleId    = get_linkset_handle_id(IsRoot, Offset, ShareId),
     AnchorUrl   = resolve_anchor_url(IsRoot, FileGuid, ShareId, OzUrl),
     RootLanding = <<OzUrl/binary, "/share/", ShareId/binary>>,
     {Items, HasMore} = build_all_items(SessionId, FileGuid, Offset),
-    %% Standard=true mode is currently disabled.
-    %% {Items, HasMore} = case Standard of
-    %%     true -> {collect_all_descendants(SessionId, FileGuid), false};
-    %%     false -> build_all_items(SessionId, FileGuid, Offset)
-    %% end,
     SignData    = build_signposting_data(IsRoot, Offset, ShareId, HandleId, FileGuid, Items),
 
     Grouped = lists:foldl(fun(Tuple, Acc) ->
@@ -172,61 +168,6 @@ collect_direct_children(SessionId, FileGuid, Offset) ->
             end
         end, Children),
     {Items, HasMore}.
-
-
-%% @private
-%% @doc Recursively collects item maps for all descendants of a directory.
-%% Used when ?standard=true to produce a flat list of all nested files.
-%% NOW COMMENTED OUT! SHOULD NOT BE USED ON PRODUCTION, BUT CODE LEFT TO SHOW HOW IT WOULD WORK.
-%%-spec collect_all_descendants(session:id(), file_id:file_guid()) ->
-%%    [json_utils:json_map()].
-%%collect_all_descendants(SessionId, FileGuid) ->
-%%    {ok, FileAttr} = ?lfm_check(lfm:stat(SessionId, ?FILE_REF(FileGuid), [type, name])),
-%%    case FileAttr#file_attr.type of
-%%        ?DIRECTORY_TYPE ->
-%%            collect_all_descendants_acc(SessionId, FileGuid, [], oz_share_data_prefix());
-%%        _ ->
-%%            {ok, ObjectId} = file_id:guid_to_objectid(FileGuid),
-%%            ContentUrl = oz_share_data_url(ObjectId, <<"/content">>),
-%%            {MimeT, MimeS, _} = cow_mimetypes:all(FileAttr#file_attr.name),
-%%            [#{<<"href">> => ContentUrl,
-%%               <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
-%%               <<"title">> => FileAttr#file_attr.name}]
-%%    end.
-%%
-%%%% @private
-%%-spec collect_all_descendants_acc(session:id(), file_id:file_guid(),
-%%    [json_utils:json_map()], binary()) -> [json_utils:json_map()].
-%%collect_all_descendants_acc(SessionId, DirGuid, Acc, OzDataPrefix) ->
-%%    {ok, Children, _Token} = ?lfm_check(lfm:get_children_attrs(
-%%        SessionId, ?FILE_REF(DirGuid),
-%%        #{offset => 0, limit => 16#FFFFFFFF, tune_for_large_continuous_listing => false},
-%%        [guid, name, type]
-%%    )),
-%%    {NewItems, SubDirs} = lists:foldl(
-%%        fun(#file_attr{guid = CG, name = CN, type = CT}, {Items, Dirs}) ->
-%%            {ok, ChildId} = file_id:guid_to_objectid(CG),
-%%            ChildUrl = <<OzDataPrefix/binary, ChildId/binary, "/content">>,
-%%            case CT of
-%%                ?DIRECTORY_TYPE ->
-%%                    Item = #{<<"href">> => ChildUrl,
-%%                             <<"type">> => <<"application/x-tar">>,
-%%                             <<"title">> => CN},
-%%                    {[Item | Items], [CG | Dirs]};
-%%                ?REGULAR_FILE_TYPE ->
-%%                    {MimeT, MimeS, _} = cow_mimetypes:all(CN),
-%%                    Item = #{<<"href">> => ChildUrl,
-%%                             <<"type">> => <<MimeT/binary, "/", MimeS/binary>>,
-%%                             <<"title">> => CN},
-%%                    {[Item | Items], Dirs};
-%%                _ ->
-%%                    {Items, Dirs}
-%%            end
-%%        end, {[], []}, Children),
-%%    Acc2 = NewItems ++ Acc,
-%%    lists:foldl(fun(SubDirGuid, A) ->
-%%        collect_all_descendants_acc(SessionId, SubDirGuid, A, OzDataPrefix)
-%%    end, Acc2, SubDirs).
 
 
 %%%===================================================================
@@ -427,6 +368,22 @@ signposting_tuple_to_linkset_entry({Rel, Href, Mime, Profile, undefined}) ->
 signposting_tuple_to_linkset_entry({Rel, Href, Mime, Profile, Title}) ->
     {Rel, #{<<"href">> => Href, <<"type">> => Mime, <<"profile">> => Profile, <<"title">> => Title}}.
 
+
+%% @private
+-spec get_linkset_handle_id(boolean(), non_neg_integer(), od_share:id()) ->
+    od_handle:id() | undefined.
+get_linkset_handle_id(true = _IsRoot, 0 = _Offset, ShareId) ->
+    get_share_handle_id(ShareId);
+get_linkset_handle_id(_IsRoot, _Offset, _ShareId) ->
+    undefined.
+
+%% @private
+-spec get_share_handle_id(od_share:id()) -> od_handle:id() | undefined.
+get_share_handle_id(ShareId) ->
+    case share_logic:get_handle(?GUEST_SESS_ID, ShareId) of
+        {ok, HandleId} -> HandleId;
+        {error, _} -> undefined
+    end.
 
 %% @private
 %% @doc Returns the anchor URL: landing page for root, data URL for nested.

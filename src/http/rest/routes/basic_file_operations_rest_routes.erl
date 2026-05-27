@@ -198,7 +198,7 @@ routes() -> [
         b_gri = #b_gri{
             type = op_file,
             id = ?OBJECTID_BINDING(id),
-            aspect = manifest_jsonld,
+            aspect = jsonld_manifest,
             scope = public
         }
     }},
@@ -213,14 +213,14 @@ routes() -> [
             scope = public
         }
     }},
-    %% Export detached RO-Crate aggregated from per-file/per-folder JSON metadata fragments
-    {<<"/data/:id/detached-ro-crate-export">>, rest_handler, #rest_req{
+    %% Get detached RO-Crate aggregated from per-file/per-folder JSON metadata fragments
+    {<<"/data/:id/detached-ro-crate">>, rest_handler, #rest_req{
         method = 'GET',
         produces = [<<"application/json">>, <<"application/ld+json">>],
         b_gri = #b_gri{
             type = op_file,
             id = ?OBJECTID_BINDING(id),
-            aspect = ro_crate_export,
+            aspect = detached_ro_crate,
             scope = public
         }
     }}

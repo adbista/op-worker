@@ -7,7 +7,7 @@
 %%%-------------------------------------------------------------------
 %%% @doc
 %%% Shared helper for paginated listing of directory children in
-%%% share contexts (used by handle_manifest_jsonld and handle_signposting).
+%%% share contexts (used by handle_manifest_jsonld and share_signposting).
 %%%
 %%% Uses a fixed server-side page size ({@link page_limit/0}).
 %%% The client controls only the offset; the limit is not configurable.

@@ -52,9 +52,9 @@ get_response(#gri{aspect = As}, Result) when
     ?OK_REPLY(Result);
 
 get_response(#gri{aspect = As}, {Body, Headers}) when
-    As =:= manifest_jsonld;
+    As =:= jsonld_manifest;
     As =:= content_linkset;
-    As =:= ro_crate_export
+    As =:= detached_ro_crate
 ->
     #rest_resp{code = ?HTTP_200_OK, headers = Headers, body = Body};
 

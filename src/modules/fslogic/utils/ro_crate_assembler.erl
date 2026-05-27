@@ -68,7 +68,7 @@
 -include_lib("ctool/include/logging.hrl").
 
 -export([
-    export_ro_crate/3
+    export_ro_crate/2
 ]).
 
 -define(RO_CRATE_CONTEXT, [
@@ -107,11 +107,11 @@
 %%% API
 %%%===================================================================
 
--spec export_ro_crate(session:id(), file_id:file_guid(),
-    od_handle:id() | undefined) -> json_utils:json_map().
-export_ro_crate(SessionId, RootFileGuid, HandleId) ->
+-spec export_ro_crate(session:id(), file_id:file_guid()) -> json_utils:json_map().
+export_ro_crate(SessionId, RootFileGuid) ->
     {ok, RootAttr} = ?lfm_check(lfm:stat(SessionId, ?FILE_REF(RootFileGuid),
         [guid, name, type, size, mtime, creation_time])),
+    HandleId = get_share_handle_id(RootFileGuid),
     OzUrl = oneprovider:get_oz_url(),
     OzDataPrefix = <<OzUrl/binary, "/api/v3/onezone/shares/data/">>,
     State0 = #{
@@ -156,6 +156,16 @@ export_ro_crate(SessionId, RootFileGuid, HandleId) ->
 %%%===================================================================
 %%% Internal - traversal
 %%%===================================================================
+
+%% @private
+-spec get_share_handle_id(file_id:file_guid()) -> od_handle:id() | undefined.
+get_share_handle_id(FileGuid) ->
+    ShareId = file_id:guid_to_share_id(FileGuid),
+    case share_logic:get_handle(?GUEST_SESS_ID, ShareId) of
+        {ok, HandleId} -> HandleId;
+        {error, _} -> undefined
+    end.
+
 
 %% @private
 %% @doc DFS step. Returns the (rewritten) `@id' that represents this
