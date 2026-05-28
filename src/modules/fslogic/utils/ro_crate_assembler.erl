@@ -87,19 +87,24 @@
 %%   guid_to_id   : #{file_id:file_guid() => binary()}
 %%                  caches the canonical (rewritten) primary @id
 %%                  per file/folder so revisits return the same id
+%%   guid_to_path : #{file_id:file_guid() => binary()}
+%%                  caches the relative path for each file/folder
 %%   user_supplied: sets:set(NodeId :: binary())
 %%                  ids of nodes whose payload came from the user
 %%                  (vs. synthesized fallback) - used to decide
 %%                  whether `hasPart' may be auto-populated
 %%   session      : session:id()
 %%   oz_data_prefix : <OzUrl>/api/v3/onezone/shares/data/
+%%   root_guid    : file_id:file_guid() of the share root
 -type state() :: #{
     nodes := #{binary() => map()},
     visited_guid := sets:set(file_id:file_guid()),
     guid_to_id := #{file_id:file_guid() => binary()},
+    guid_to_path := #{file_id:file_guid() => binary()},
     user_supplied := sets:set(binary()),
     session := session:id(),
-    oz_data_prefix := binary()
+    oz_data_prefix := binary(),
+    root_guid := file_id:file_guid()
 }.
 
 
@@ -117,14 +122,16 @@ export_ro_crate(SessionId, RootFileGuid) ->
     State0 = #{
         nodes => #{}, visited_guid => sets:new(),
         guid_to_id => #{},
+        guid_to_path => #{},
         user_supplied => sets:new(), session => SessionId,
-        oz_data_prefix => OzDataPrefix
+        oz_data_prefix => OzDataPrefix,
+        root_guid => RootFileGuid
     },
     %% Each file/folder gets a canonical, OZ-routed `@id' computed
     %% from its objectid: `<OzData>/<ObjectId>' for Dataset entities
     %% (folders/datasets are not directly downloadable), or
     %% `<OzData>/<ObjectId>/content' for File / DataDownload 
-    {RootPrimaryId0, State1} = traverse(RootAttr, State0),
+    {RootPrimaryId0, State1} = traverse(RootAttr, <<"">>, State0),
 
     %% Root-level fallback: if nothing user-supplied was found at the
     %% dataset root, treat the detached RO-Crate cached on the handle
@@ -170,27 +177,35 @@ get_share_handle_id(FileGuid) ->
 %% @private
 %% @doc DFS step. Returns the (rewritten) `@id' that represents this
 %% file/folder — the parent's `hasPart' auto-fill uses it.
--spec traverse(#file_attr{}, state()) -> {binary(), state()}.
-traverse(#file_attr{guid = Guid} = Attr,
+%% ParentPath is passed explicitly to avoid lookup issues in deep traversal.
+-spec traverse(#file_attr{}, binary(), state()) -> {binary(), state()}.
+traverse(#file_attr{guid = Guid, name = Name} = Attr, ParentPath,
          #{visited_guid := V, guid_to_id := G2I} = State) ->
     case sets:is_element(Guid, V) of
         true ->
             {maps:get(Guid, G2I), State};
         false ->
             State1 = State#{visited_guid => sets:add_element(Guid, V)},
+            %% Build relative path for this file/folder from parent path + name
+            LocalPath = case ParentPath of
+                <<>> -> Name;  %% Root or direct child of root
+                _    -> <<ParentPath/binary, "/", Name/binary>>
+            end,
             UserFragment = read_user_fragment(maps:get(session, State1), Guid),
             {PrimaryId, State2} = ingest_fragment(Attr, UserFragment, State1),
-            State3 = State2#{guid_to_id =>
-                (maps:get(guid_to_id, State2))#{Guid => PrimaryId}},
-            State4 = recurse_children(Attr, PrimaryId, State3),
+            State3 = State2#{
+                guid_to_id => (maps:get(guid_to_id, State2))#{Guid => PrimaryId},
+                guid_to_path => (maps:get(guid_to_path, State2))#{Guid => LocalPath}
+            },
+            State4 = recurse_children(Attr, PrimaryId, LocalPath, State3),
             {PrimaryId, State4}
     end.
 
 
 %% @private
--spec recurse_children(#file_attr{}, binary(), state()) -> state().
+-spec recurse_children(#file_attr{}, binary(), binary(), state()) -> state().
 recurse_children(#file_attr{type = ?DIRECTORY_TYPE, guid = DirGuid},
-                 ParentPrimaryId, #{session := SessionId} = State) ->
+                 ParentPrimaryId, ParentPath, #{session := SessionId} = State) ->
     {ok, Children, _Token} = ?lfm_check(lfm:get_children_attrs(
         SessionId, ?FILE_REF(DirGuid),
         #{offset => 0, limit => ?MAX_CHILDREN_LISTING,
@@ -200,14 +215,14 @@ recurse_children(#file_attr{type = ?DIRECTORY_TYPE, guid = DirGuid},
     {ChildIds, StateAfterChildren} = lists:foldl(
         fun(#file_attr{type = T} = ChildAttr, {Acc, SAcc})
               when T =:= ?DIRECTORY_TYPE; T =:= ?REGULAR_FILE_TYPE ->
-                {ChildPrimary, SAcc2} = traverse(ChildAttr, SAcc),
+                {ChildPrimary, SAcc2} = traverse(ChildAttr, ParentPath, SAcc),
                 {[ChildPrimary | Acc], SAcc2};
            (_, AccPair) ->
                 AccPair
         end, {[], State}, Children),
     maybe_auto_fill_has_part(ParentPrimaryId, lists:reverse(ChildIds),
         StateAfterChildren);
-recurse_children(_NonDir, _PrimaryId, State) ->
+recurse_children(_NonDir, _PrimaryId, _ParentPath, State) ->
     State.
 
 
@@ -276,10 +291,11 @@ normalize_fragment(_) ->
 -spec ingest_fragment(#file_attr{},
     none | {single, map()} | {graph, [map()]}, state()) ->
     {binary(), state()}.
-ingest_fragment(Attr, none, State) ->
+ingest_fragment(#file_attr{guid = Guid} = Attr, none, State) ->
     %% No user fragment — synthesize a minimal node from filesystem attrs.
     NewId = canonical_id(Attr, State),
-    Fallback = build_fallback_node(NewId, Attr),
+    LocalPath = maps:get(Guid, maps:get(guid_to_path, State), Attr#file_attr.name),
+    Fallback = build_fallback_node(NewId, Attr, LocalPath),
     {NewId, upsert_node(NewId, Fallback, State)};
 
 ingest_fragment(Attr, {single, Node}, State) ->
@@ -289,6 +305,7 @@ ingest_fragment(#file_attr{guid = Guid} = Attr, {graph, Nodes}, State) ->
     {ok, ObjectIdBin} = file_id:guid_to_objectid(Guid),
     NewId = canonical_id(Attr, State),
     DownloadUrl = download_url(Attr, State),
+    LocalPath = maps:get(Guid, maps:get(guid_to_path, State), Attr#file_attr.name),
     %% Drop wrapper-crate metadata: the descriptor and the `./' Dataset.
     Filtered = [N || N <- Nodes, not is_skipped_node(N)],
     %% Pull out the materialized entity (if present in the fragment).
@@ -297,9 +314,9 @@ ingest_fragment(#file_attr{guid = Guid} = Attr, {graph, Nodes}, State) ->
         undefined ->
             %% Fragment didn't include the materialized entity itself
             %% — synthesize one so the file is still anchored.
-            build_fallback_node(NewId, Attr);
+            build_fallback_node(NewId, Attr, LocalPath);
         Node ->
-            rewrite_materialized(Node, NewId, DownloadUrl, ObjectIdBin)
+            rewrite_materialized(Node, NewId, DownloadUrl, LocalPath, ObjectIdBin)
     end,
     %% Deep-rewrite every remaining entity's references via the rename map.
     Rename = #{ObjectIdBin => NewId},
@@ -348,15 +365,17 @@ take_materialized([N | Rest], Id, Acc) ->
 %%   * `contentUrl' that pointed back to the objectid becomes the
 %%     downloadable URL (`NewId/content'); other `contentUrl' values
 %%     (e.g. an external URL) are preserved as-is.
+%%   * `localPath' is added for re-import disambiguation.
 %% Other fields (name, encodingFormat, prov:*, etc.) are carried
 %% over verbatim.
--spec rewrite_materialized(map(), binary(), binary(), binary()) -> map().
-rewrite_materialized(Node, NewId, DownloadUrl, OldObjectId) ->
+-spec rewrite_materialized(map(), binary(), binary(), binary(), binary()) -> map().
+rewrite_materialized(Node, NewId, DownloadUrl, LocalPath, OldObjectId) ->
     N1 = Node#{<<"@id">> => NewId},
-    case maps:get(<<"contentUrl">>, N1, undefined) of
+    N2 = case maps:get(<<"contentUrl">>, N1, undefined) of
         OldObjectId -> N1#{<<"contentUrl">> => DownloadUrl};
         _           -> N1
-    end.
+    end,
+    N2#{<<"localPath">> => LocalPath}.
 
 
 %% @private
@@ -568,23 +587,24 @@ build_metadata_descriptor(RootId) ->
 
 %% @private
 -spec default_root_node(binary(), #file_attr{}) -> map().
-default_root_node(RootId, Attr) ->
-    Node = build_fallback_node(RootId, Attr),
+default_root_node(RootId, #file_attr{name = Name} = Attr) ->
+    Node = build_fallback_node(RootId, Attr, Name),
     Node#{<<"@type">> => <<"Dataset">>}.
 
 
 %% @private
 %% @doc Synthetic node from raw file attributes (used when no
 %% user fragment is present for the file/folder).
--spec build_fallback_node(binary(), #file_attr{}) -> map().
+-spec build_fallback_node(binary(), #file_attr{}, binary()) -> map().
 build_fallback_node(NodeId, #file_attr{
     type = Type, name = Name, size = Size,
     mtime = MTime, creation_time = CreationTime
-}) ->
+}, LocalPath) ->
     Base = #{
         <<"@id">> => NodeId,
         <<"@type">> => fallback_type(Type),
-        <<"name">> => Name
+        <<"name">> => Name,
+        <<"localPath">> => LocalPath
     },
     Base1 = maybe_put(<<"contentSize">>, format_size(Size), Base),
     Base2 = maybe_put(<<"dateModified">>, format_timestamp(MTime), Base1),
