@@ -246,20 +246,20 @@ build_item_tuples(Items) ->
 %% @private
 -spec build_describedby(od_share:id(), od_handle:id() | undefined) ->
     [signposting_tuple()].
-build_describedby(ShareId, HandleId) ->
+build_describedby(_ShareId, undefined) ->
+    [];
+build_describedby(_ShareId, HandleId) ->
     OzUrl     = oneprovider:get_oz_url(),
     OzDomain  = oneprovider:get_oz_domain(),
-    JsonLdUrl  = <<OzUrl/binary, "/share/", ShareId/binary, "/manifest-jsonld">>,
+    JsonLdUrl  = <<OzUrl/binary, "/handle/", HandleId/binary, "/manifest-jsonld">>,
     JsonLdLink = {<<"describedby">>, JsonLdUrl, <<"application/ld+json">>, <<"https://schema.org">>},
-    HandleLinks = build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain),
+    HandleLinks = build_handle_describedby(HandleId, OzUrl, OzDomain),
     [JsonLdLink | HandleLinks].
 
 %% @private
--spec build_handle_describedby(od_share:id(), od_handle:id() | undefined,
-    binary(), binary()) -> [signposting_tuple()].
-build_handle_describedby(_ShareId, undefined, _OzUrl, _OzDomain) ->
-    [];
-build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
+-spec build_handle_describedby(od_handle:id(), binary(), binary()) ->
+    [signposting_tuple()].
+build_handle_describedby(HandleId, OzUrl, OzDomain) ->
     case handle_logic:get_public_data(?GUEST_SESS_ID, HandleId) of
         {ok, #document{value = #od_handle{
             metadata_schema = Schema,
@@ -280,9 +280,9 @@ build_handle_describedby(ShareId, HandleId, OzUrl, OzDomain) ->
                     OaiEnc = http_utils:url_encode(OaiId),
                     OaiUrl = <<OzUrl/binary, "/oai_pmh?verb=GetRecord&identifier=",
                                OaiEnc/binary, "&metadataPrefix=", OaiPrefix/binary>>,
-                    DirectUrl = <<OzUrl/binary, "/share/", ShareId/binary,
+                    DirectUrl = <<OzUrl/binary, "/handle/", HandleId/binary,
                                   "/metadata/", Path/binary>>,
-                    RoCrateUrl = <<OzUrl/binary, "/share/", ShareId/binary, "/ro-crate-metadata.json">>,
+                    RoCrateUrl = <<OzUrl/binary, "/handle/", HandleId/binary, "/ro-crate-metadata.json">>,
                     [
                         {<<"describedby">>, RoCrateUrl, <<"application/ld+json">>, <<"https://w3id.org/ro/crate">>},
                         {<<"describedby">>, DirectUrl, MimeType, DirectProfile},
