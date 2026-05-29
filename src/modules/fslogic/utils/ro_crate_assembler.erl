@@ -20,9 +20,10 @@
 %%%     gets its own descriptor + root Dataset emitted at the end);
 %%%
 %%%   * the "materialized" entity (typically `@type: File' or
-%%%     `Dataset') whose `@id' equals the Onedata objectid of the
-%%%     file/folder this fragment describes — this is the entity
-%%%     representing the actual content within Onedata;
+%%%     `Dataset') representing the actual content within Onedata.
+%%%     In fragments produced by the detached RO-Crate materializer
+%%%     this entity is the only entity referenced by the fragment's
+%%%     `./' Root Data Entity and carries provenance fields;
 %%%
 %%%   * accompanying entities (provenance sources, CreateActions,
 %%%     SoftwareApplications, Organizations, etc.) referenced from
@@ -30,11 +31,11 @@
 %%%
 %%% Per-fragment rewriting:
 %%%
-%%%   * the materialized entity's `@id' is rewritten from the bare
-%%%     objectid to the OZ-routed URL `<OzData>/<ObjectId>';
-%%%   * its `contentUrl' (when it pointed back to the objectid)
+%%%   * the materialized entity's `@id' is rewritten from the private
+%%%     lookup/object id to the OZ-routed URL `<OzData>/<ObjectId>';
+%%%   * its `contentUrl' (when it pointed back to the private id)
 %%%     becomes the downloadable URL `<OzData>/<ObjectId>/content';
-%%%   * every reference to the old objectid found anywhere in the
+%%%   * every reference to the old materialized id found anywhere in the
 %%%     fragment (e.g. `CreateAction.result.@id') is rewritten via
 %%%     the same rename map;
 %%%   * all other entities are preserved verbatim (their original
@@ -288,15 +289,16 @@ normalize_fragment(_) ->
 %% @private
 %% @doc Ingests a fragment for a single file/folder.
 %%
-%% The "materialized entity" is the node whose `@id' equals the
-%% file's Onedata objectid (as binary). That entity represents the
-%% file/folder itself within the user-supplied crate; its `@id'
-%% gets rewritten to the OZ-routed URL `<OzData>/<ObjectId>' and
-%% its `contentUrl' (if it pointed back to the objectid) is rewritten
-%% to the downloadable URL `<OzData>/<ObjectId>/content'.
+%% The "materialized entity" represents the file/folder itself within
+%% the user-supplied crate. It is detected solely by the
+%% materializer-produced wrapper root (`./') whose `hasPart' points to
+%% a provenance-bearing Onedata entity. Its `@id' gets rewritten to
+%% the OZ-routed URL `<OzData>/<ObjectId>' and its `contentUrl' (if it
+%% pointed back to the private lookup/object id) is rewritten to the
+%% downloadable URL `<OzData>/<ObjectId>/content'.
 %%
-%% Every other reference to the old objectid found anywhere in the
-%% fragment (e.g. `CreateAction.result.@id') is rewritten via the
+%% Every other reference to the old materialized id found anywhere in
+%% the fragment (e.g. `CreateAction.result.@id') is rewritten via the
 %% same rename map.
 %%
 %% Skipped entities:
@@ -321,26 +323,46 @@ ingest_fragment(Attr, {single, Node}, State) ->
     ingest_fragment(Attr, {graph, [Node]}, State);
 
 ingest_fragment(#file_attr{guid = Guid} = Attr, {graph, Nodes}, State) ->
-    {ok, ObjectIdBin} = file_id:guid_to_objectid(Guid),
     NewId = canonical_id(Attr, State),
     DownloadUrl = download_url(Attr, State),
     LocalPath = maps:get(Guid, maps:get(guid_to_path, State), Attr#file_attr.name),
+    DeclaredMaterializedIds = root_data_entity_materialized_ids(Nodes),
     %% Drop wrapper-crate metadata: the descriptor and the `./' Dataset.
     Filtered = [N || N <- Nodes, not is_skipped_node(N)],
     %% Pull out the materialized entity (if present in the fragment).
-    {MaterializedOpt, OtherNodes} = take_materialized(Filtered, ObjectIdBin),
-    Materialized = case MaterializedOpt of
-        undefined ->
+    {MaterializedIdOpt, MaterializedOpt, OtherNodes} =
+        take_materialized(Filtered, DeclaredMaterializedIds),
+    PrivateSources = resolve_private_provenance_sources(
+        build_private_provenance_sources(Filtered)
+    ),
+    {Materialized, RewriteIds, StateUpsertFun} = case {MaterializedIdOpt, MaterializedOpt} of
+        {undefined, undefined} ->
             %% Fragment didn't include the materialized entity itself
             %% — synthesize one so the file is still anchored.
-            build_fallback_node(NewId, Attr, LocalPath);
-        Node ->
-            rewrite_materialized(Node, NewId, DownloadUrl, LocalPath, ObjectIdBin)
+            {
+                build_fallback_node(NewId, Attr, LocalPath),
+                [],
+                fun upsert_node/3
+            };
+        {OldMaterializedId, Node} ->
+            {
+                flatten_private_provenance_refs(
+                    rewrite_materialized(Node, NewId, DownloadUrl, LocalPath, [OldMaterializedId]),
+                    PrivateSources
+                ),
+                [OldMaterializedId],
+                fun upsert_user_node/3
+            }
     end,
     %% Deep-rewrite every remaining entity's references via the rename map.
-    Rename = #{ObjectIdBin => NewId},
-    RewrittenOthers = [rewrite_references_with_map(N, Rename) || N <- OtherNodes],
-    State1 = upsert_user_node(NewId, Materialized, State),
+    %% Only private ids of the materialized Onedata object are rewritten;
+    %% source/provenance entity ids (usually external URLs) remain intact.
+    Rename = maps:from_list([{Id, NewId} || Id <- RewriteIds]),
+    RewrittenOthers = [
+        flatten_private_provenance_refs(rewrite_references_with_map(N, Rename), PrivateSources)
+        || N <- drop_private_provenance_layers(OtherNodes, PrivateSources, RewriteIds)
+    ],
+    State1 = StateUpsertFun(NewId, Materialized, State),
     State2 = lists:foldl(
         fun(N, S) ->
             case maps:get(<<"@id">>, N, undefined) of
@@ -357,44 +379,110 @@ ingest_fragment(#file_attr{guid = Guid} = Attr, {graph, Nodes}, State) ->
 -spec is_skipped_node(map()) -> boolean().
 is_skipped_node(#{<<"@id">> := ?METADATA_DESCRIPTOR_ID}) -> true;
 is_skipped_node(#{<<"@id">> := <<"./">>}) -> true;
-is_skipped_node(#{<<"conformsTo">> := #{<<"@id">> := ?RO_CRATE_CONFORMS_TO}}) -> true;
 is_skipped_node(_) -> false.
 
 
 %% @private
-%% @doc Picks the node whose `@id' equals the file's objectid (the
-%% "materialized" entity) and returns it together with the remaining
-%% list. When no such node exists, returns `{undefined, Nodes}'.
--spec take_materialized([map()], binary()) ->
-    {map() | undefined, [map()]}.
-take_materialized(Nodes, ObjectIdBin) ->
-    take_materialized(Nodes, ObjectIdBin, []).
+%% @doc Extracts materialized entity references declared by the
+%% fragment-local Root Data Entity (`./'). The detached RO-Crate
+%% materializer emits that root with `hasPart' pointing exclusively at
+%% the newly materialized Onedata object.
+-spec root_data_entity_materialized_ids([map()]) -> [binary()].
+root_data_entity_materialized_ids(Nodes) ->
+    case lists:search(fun
+        (#{<<"@id">> := <<"./">>}) -> true;
+        (_) -> false
+    end, Nodes) of
+        {value, RootDataEntity} ->
+            ref_ids(maps:get(<<"hasPart">>, RootDataEntity, []));
+        false ->
+            []
+    end.
 
-take_materialized([], _ObjectIdBin, Acc) ->
-    {undefined, lists:reverse(Acc)};
-take_materialized([#{<<"@id">> := Id} = N | Rest], Id, Acc) ->
-    {N, lists:reverse(Acc, Rest)};
-take_materialized([N | Rest], Id, Acc) ->
-    take_materialized(Rest, Id, [N | Acc]).
+
+%% @private
+%% @doc Picks the materialized entity and returns its old id, the node,
+%% and the remaining list. In mini-crates produced by the materializer
+%% the wrapper-root `hasPart' is the authoritative pointer to the
+%% Onedata object represented by this filesystem entry.
+-spec take_materialized([map()], [binary()]) ->
+    {binary() | undefined, map() | undefined, [map()]}.
+take_materialized(Nodes, DeclaredMaterializedIds) ->
+    take_declared_materialized(Nodes, DeclaredMaterializedIds).
+
+
+%% @private
+-spec take_declared_materialized([map()], [binary()]) ->
+    {binary() | undefined, map() | undefined, [map()]}.
+take_declared_materialized(Nodes, DeclaredMaterializedIds) ->
+    case lists:dropwhile(fun(DeclaredId) ->
+        case take_node_by_id(Nodes, DeclaredId) of
+            {ok, _Node, _Rest} -> false;
+            error -> true
+        end
+    end, DeclaredMaterializedIds) of
+        [MaterializedId | _] ->
+            {ok, Node, Rest} = take_node_by_id(Nodes, MaterializedId),
+            {MaterializedId, Node, Rest};
+        [] ->
+            {undefined, undefined, Nodes}
+    end.
+
+
+%% @private
+-spec take_node_by_id([map()], binary()) -> {ok, map(), [map()]} | error.
+take_node_by_id(Nodes, Id) ->
+    take_node_by_id(Nodes, Id, []).
+
+take_node_by_id([], _Id, _Acc) ->
+    error;
+take_node_by_id([#{<<"@id">> := Id} = N | Rest], Id, Acc) ->
+    {ok, N, lists:reverse(Acc, Rest)};
+take_node_by_id([N | Rest], Id, Acc) ->
+    take_node_by_id(Rest, Id, [N | Acc]).
 
 
 %% @private
 %% @doc Rewrites the materialized entity:
 %%   * `@id' becomes the OZ-routed URL (NewId);
-%%   * `contentUrl' that pointed back to the objectid becomes the
+%%   * `contentUrl' that pointed back to one of the private materialized ids becomes the
 %%     downloadable URL (`NewId/content'); other `contentUrl' values
 %%     (e.g. an external URL) are preserved as-is.
 %%   * `localPath' is added for re-import disambiguation.
 %% Other fields (name, encodingFormat, prov:*, etc.) are carried
 %% over verbatim.
--spec rewrite_materialized(map(), binary(), binary(), binary(), binary()) -> map().
-rewrite_materialized(Node, NewId, DownloadUrl, LocalPath, OldObjectId) ->
+-spec rewrite_materialized(map(), binary(), binary(), binary(), [binary()]) -> map().
+rewrite_materialized(Node, NewId, DownloadUrl, LocalPath, OldIds) ->
     N1 = Node#{<<"@id">> => NewId},
     N2 = case maps:get(<<"contentUrl">>, N1, undefined) of
-        OldObjectId -> N1#{<<"contentUrl">> => DownloadUrl};
+        OldId when is_binary(OldId) ->
+            case ordsets:is_element(OldId, OldIds) of
+                true -> N1#{<<"contentUrl">> => DownloadUrl};
+                false -> N1
+            end;
         _           -> N1
     end,
     N2#{<<"localPath">> => LocalPath}.
+
+
+%% @private
+-spec materialization_action_id(binary()) -> binary().
+materialization_action_id(Id) ->
+    <<"#materialization-action-", Id/binary>>.
+
+
+%% @private
+-spec ref_ids(term()) -> [binary()].
+ref_ids(undefined) ->
+    [];
+ref_ids(Refs) when is_list(Refs) ->
+    lists:flatmap(fun ref_ids/1, Refs);
+ref_ids(#{<<"@id">> := Id}) when is_binary(Id) ->
+    [Id];
+ref_ids(Id) when is_binary(Id) ->
+    [Id];
+ref_ids(_) ->
+    [].
 
 
 %% @private
@@ -433,6 +521,254 @@ rewrite_references_with_map(L, Rename) when is_list(L) ->
     [rewrite_references_with_map(E, Rename) || E <- L];
 rewrite_references_with_map(Other, _Rename) ->
     Other.
+
+
+%%%===================================================================
+%%% Internal - previous materialization layers
+%%%===================================================================
+
+%% @private
+%% @doc The save-metadata lambda preserves earlier Onedata materialized
+%% objects as provenance sources. During export these raw fileIds must
+%% not become parallel public graph entities. Instead, provenance source
+%% fields are flattened to the sources of those earlier layers.
+-spec build_private_provenance_sources([map()]) -> #{binary() => [map()]}.
+build_private_provenance_sources(Nodes) ->
+    maps:from_list(lists:filtermap(fun
+        (#{<<"@id">> := Id} = Node) ->
+            case is_private_materialization_layer(Id, Node) of
+                true ->
+                    case private_provenance_sources(Id, Node, Nodes) of
+                        [] -> false;
+                        Refs -> {true, {Id, dedup_ref_values(Refs)}}
+                    end;
+                false ->
+                    false
+            end;
+        (_) ->
+            false
+    end, Nodes)).
+
+
+%% @private
+-spec is_private_materialization_layer(binary(), map()) -> boolean().
+is_private_materialization_layer(Id, Node) ->
+    is_onedata_objectid(Id) andalso (
+        maps:is_key(<<"prov:wasDerivedFrom">>, Node) orelse
+        maps:is_key(<<"prov:wasGeneratedBy">>, Node)
+    ).
+
+
+%% @private
+-spec is_onedata_objectid(term()) -> boolean().
+is_onedata_objectid(Id) when is_binary(Id) ->
+    try
+        case file_id:objectid_to_guid(Id) of
+            {ok, _Guid} -> true;
+            _ -> false
+        end
+    catch _:_ ->
+        false
+    end;
+is_onedata_objectid(_) ->
+    false.
+
+
+%% @private
+-spec private_provenance_sources(binary(), map(), [map()]) -> [map()].
+private_provenance_sources(Id, Node, Nodes) ->
+    case ref_values(maps:get(<<"prov:wasDerivedFrom">>, Node, undefined)) of
+        [] -> private_action_sources(Id, Node, Nodes);
+        Refs -> Refs
+    end.
+
+
+%% @private
+-spec private_action_sources(binary(), map(), [map()]) -> [map()].
+private_action_sources(Id, Node, Nodes) ->
+    ActionIds = dedup_ids([materialization_action_id(Id) |
+        ref_ids(maps:get(<<"prov:wasGeneratedBy">>, Node, undefined))
+    ]),
+    private_action_sources(ActionIds, Nodes).
+
+private_action_sources([], _Nodes) ->
+    [];
+private_action_sources([ActionId | Rest], Nodes) ->
+    case take_node_by_id(Nodes, ActionId) of
+        {ok, Action, _} ->
+            case ref_values(maps:get(<<"object">>, Action, undefined)) of
+                [] ->
+                    case ref_values(maps:get(<<"prov:used">>, Action, undefined)) of
+                        [] -> private_action_sources(Rest, Nodes);
+                        Refs -> Refs
+                    end;
+                Refs ->
+                    Refs
+            end;
+        error ->
+            private_action_sources(Rest, Nodes)
+    end.
+
+
+%% @private
+-spec resolve_private_provenance_sources(#{binary() => [map()]}) ->
+    #{binary() => [map()]}.
+resolve_private_provenance_sources(Sources) ->
+    maps:map(fun(Id, Refs) ->
+        dedup_ref_values(resolve_private_refs(Refs, Sources,
+            sets:add_element(Id, sets:new())))
+    end, Sources).
+
+
+%% @private
+-spec resolve_private_refs([map()], #{binary() => [map()]}, sets:set(binary())) ->
+    [map()].
+resolve_private_refs(Refs, Sources, Seen) ->
+    lists:flatmap(fun
+        (#{<<"@id">> := Id} = Ref) ->
+            case maps:get(Id, Sources, undefined) of
+                undefined ->
+                    [Ref];
+                NextRefs ->
+                    case sets:is_element(Id, Seen) of
+                        true ->
+                            [Ref];
+                        false ->
+                            resolve_private_refs(NextRefs, Sources,
+                                sets:add_element(Id, Seen))
+                    end
+            end;
+        (Other) ->
+            [Other]
+    end, Refs).
+
+
+%% @private
+-spec drop_private_provenance_layers([map()], #{binary() => [map()]}, [binary()]) ->
+    [map()].
+drop_private_provenance_layers(Nodes, PrivateSources, CurrentMaterializedIds) ->
+    PrivateIds = maps:keys(PrivateSources),
+    CurrentIdsSet = sets:from_list(CurrentMaterializedIds),
+    DroppedNodeIds = sets:from_list(PrivateIds),
+    DroppedActionIds = sets:from_list([
+        materialization_action_id(Id) || Id <- PrivateIds,
+        not sets:is_element(Id, CurrentIdsSet)
+    ]),
+    [N || #{<<"@id">> := Id} = N <- Nodes,
+        not sets:is_element(Id, DroppedNodeIds),
+        not sets:is_element(Id, DroppedActionIds)
+    ].
+
+
+%% @private
+-spec flatten_private_provenance_refs(term(), #{binary() => [map()]}) -> term().
+flatten_private_provenance_refs(M, Sources) when is_map(M) ->
+    maps:map(fun(K, V) ->
+        case is_provenance_source_field(K) of
+            true -> replace_private_provenance_refs(V, Sources);
+            false -> flatten_private_provenance_refs(V, Sources)
+        end
+    end, M);
+flatten_private_provenance_refs(L, Sources) when is_list(L) ->
+    [flatten_private_provenance_refs(E, Sources) || E <- L];
+flatten_private_provenance_refs(Other, _Sources) ->
+    Other.
+
+
+%% @private
+-spec is_provenance_source_field(term()) -> boolean().
+is_provenance_source_field(<<"prov:wasDerivedFrom">>) -> true;
+is_provenance_source_field(<<"wasDerivedFrom">>) -> true;
+is_provenance_source_field(<<"object">>) -> true;
+is_provenance_source_field(<<"prov:used">>) -> true;
+is_provenance_source_field(_) -> false.
+
+
+%% @private
+-spec replace_private_provenance_refs(term(), #{binary() => [map()]}) -> term().
+replace_private_provenance_refs(#{<<"@id">> := Id} = Ref, Sources) ->
+    case maps:get(Id, Sources, undefined) of
+        undefined -> Ref;
+        Refs -> unwrap_ref_values(Refs)
+    end;
+replace_private_provenance_refs(Refs, Sources) when is_list(Refs) ->
+    dedup_reference_terms(lists:flatmap(fun(Ref) ->
+        case replace_private_provenance_refs(Ref, Sources) of
+            L when is_list(L) -> L;
+            Single -> [Single]
+        end
+    end, Refs));
+replace_private_provenance_refs(Id, Sources) when is_binary(Id) ->
+    case maps:get(Id, Sources, undefined) of
+        undefined -> Id;
+        Refs -> unwrap_ref_values(Refs)
+    end;
+replace_private_provenance_refs(Other, _Sources) ->
+    Other.
+
+
+%% @private
+-spec unwrap_ref_values([map()]) -> map() | [map()].
+unwrap_ref_values([Ref]) ->
+    Ref;
+unwrap_ref_values(Refs) ->
+    Refs.
+
+
+%% @private
+-spec ref_values(term()) -> [map()].
+ref_values(undefined) ->
+    [];
+ref_values(Refs) when is_list(Refs) ->
+    lists:flatmap(fun ref_values/1, Refs);
+ref_values(#{<<"@id">> := Id}) when is_binary(Id) ->
+    [#{<<"@id">> => Id}];
+ref_values(Id) when is_binary(Id) ->
+    [#{<<"@id">> => Id}];
+ref_values(_) ->
+    [].
+
+
+%% @private
+-spec dedup_ref_values([map()]) -> [map()].
+dedup_ref_values(Refs) ->
+    {_, DedupedRev} = lists:foldl(fun
+        (#{<<"@id">> := Id} = Ref, {Seen, Acc}) ->
+            case sets:is_element(Id, Seen) of
+                true -> {Seen, Acc};
+                false -> {sets:add_element(Id, Seen), [Ref | Acc]}
+            end;
+        (_Other, AccPair) ->
+            AccPair
+    end, {sets:new(), []}, Refs),
+    lists:reverse(DedupedRev).
+
+
+%% @private
+-spec dedup_reference_terms([term()]) -> [term()].
+dedup_reference_terms(Refs) ->
+    {_, DedupedRev} = lists:foldl(fun
+        (#{<<"@id">> := Id} = Ref, {Seen, Acc}) ->
+            case sets:is_element(Id, Seen) of
+                true -> {Seen, Acc};
+                false -> {sets:add_element(Id, Seen), [Ref | Acc]}
+            end;
+        (Other, {Seen, Acc}) ->
+            {Seen, [Other | Acc]}
+    end, {sets:new(), []}, Refs),
+    lists:reverse(DedupedRev).
+
+
+%% @private
+-spec dedup_ids([binary()]) -> [binary()].
+dedup_ids(Ids) ->
+    {_, DedupedRev} = lists:foldl(fun(Id, {Seen, Acc}) ->
+        case sets:is_element(Id, Seen) of
+            true -> {Seen, Acc};
+            false -> {sets:add_element(Id, Seen), [Id | Acc]}
+        end
+    end, {sets:new(), []}, Ids),
+    lists:reverse(DedupedRev).
 
 
 %%%===================================================================
