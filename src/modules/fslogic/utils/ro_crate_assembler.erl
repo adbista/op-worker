@@ -88,7 +88,7 @@
 %%                  caches the canonical (rewritten) primary @id
 %%                  per file/folder so revisits return the same id
 %%   guid_to_path : #{file_id:file_guid() => binary()}
-%%                  caches the relative path for each file/folder
+%%                  caches the export localPath for each file/folder
 %%   user_supplied: sets:set(NodeId :: binary())
 %%                  ids of nodes whose payload came from the user
 %%                  (vs. synthesized fallback) - used to decide
@@ -177,29 +177,48 @@ get_share_handle_id(FileGuid) ->
 %% @private
 %% @doc DFS step. Returns the (rewritten) `@id' that represents this
 %% file/folder — the parent's `hasPart' auto-fill uses it.
-%% ParentPath is passed explicitly to avoid lookup issues in deep traversal.
+%% ParentPath is the current path relative to the exported crate root.
 -spec traverse(#file_attr{}, binary(), state()) -> {binary(), state()}.
-traverse(#file_attr{guid = Guid, name = Name} = Attr, ParentPath,
+traverse(#file_attr{guid = Guid} = Attr, ParentPath,
          #{visited_guid := V, guid_to_id := G2I} = State) ->
     case sets:is_element(Guid, V) of
         true ->
             {maps:get(Guid, G2I), State};
         false ->
             State1 = State#{visited_guid => sets:add_element(Guid, V)},
-            %% Build relative path for this file/folder from parent path + name
-            LocalPath = case ParentPath of
-                <<>> -> Name;  %% Root or direct child of root
-                _    -> <<ParentPath/binary, "/", Name/binary>>
-            end,
-            UserFragment = read_user_fragment(maps:get(session, State1), Guid),
-            {PrimaryId, State2} = ingest_fragment(Attr, UserFragment, State1),
-            State3 = State2#{
-                guid_to_id => (maps:get(guid_to_id, State2))#{Guid => PrimaryId},
-                guid_to_path => (maps:get(guid_to_path, State2))#{Guid => LocalPath}
+            LocalPath = build_local_path(Attr, ParentPath, State1),
+            State2 = State1#{
+                guid_to_path => (maps:get(guid_to_path, State1))#{Guid => LocalPath}
             },
-            State4 = recurse_children(Attr, PrimaryId, LocalPath, State3),
-            {PrimaryId, State4}
+            UserFragment = read_user_fragment(maps:get(session, State2), Guid),
+            {PrimaryId, State3} = ingest_fragment(Attr, UserFragment, State2),
+            State4 = State3#{
+                guid_to_id => (maps:get(guid_to_id, State3))#{Guid => PrimaryId}
+            },
+            ChildrenParentPath = children_parent_path(Attr, LocalPath, State4),
+            State5 = recurse_children(Attr, PrimaryId, ChildrenParentPath, State4),
+            {PrimaryId, State5}
     end.
+
+
+%% @private
+%% @doc Builds RO-Crate localPath values relative to the exported crate root.
+%% The root node keeps its display name, while descendants omit that prefix.
+-spec build_local_path(#file_attr{}, binary(), state()) -> binary().
+build_local_path(#file_attr{guid = RootGuid, name = Name}, _ParentPath, #{root_guid := RootGuid}) ->
+    Name;
+build_local_path(#file_attr{name = Name}, <<>>, _State) ->
+    Name;
+build_local_path(#file_attr{name = Name}, ParentPath, _State) ->
+    <<ParentPath/binary, "/", Name/binary>>.
+
+
+%% @private
+-spec children_parent_path(#file_attr{}, binary(), state()) -> binary().
+children_parent_path(#file_attr{guid = RootGuid}, _LocalPath, #{root_guid := RootGuid}) ->
+    <<>>;
+children_parent_path(_Attr, LocalPath, _State) ->
+    LocalPath.
 
 
 %% @private
